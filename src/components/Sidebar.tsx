@@ -3,6 +3,7 @@ import {
   Building2,
   CalendarCheck2,
   CheckSquare,
+  ClipboardPlus,
   LayoutGrid,
   LocateFixed,
   LogOut,
@@ -60,6 +61,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'overview', label: 'Dashboard', icon: LayoutGrid },
   { id: 'visits', label: 'Visits', icon: CalendarCheck2 },
+  { id: 'create-visit-log', label: 'Create Visit Log', icon: ClipboardPlus },
   { id: 'dealers', label: 'Dealers', icon: Building2 },
   { id: 'map', label: 'Field Map', icon: MapIcon },
   { id: 'followups', label: 'Follow-ups', icon: CheckSquare },

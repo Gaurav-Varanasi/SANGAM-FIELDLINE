@@ -160,16 +160,34 @@ export function OverviewView({
   );
 
   const isTodaySelected = dashboard.isTodaySelected;
+  const isFutureDateSelected = dashboard.isFutureDateSelected;
   const dayHeadingPrefix = isTodaySelected
     ? "Today's"
     : dashboard.selectedDateShortLabel === 'Yesterday'
       ? "Yesterday's"
-      : `${dashboard.selectedDateShortLabel}`;
+      : dashboard.selectedDateShortLabel === 'Tomorrow'
+        ? "Tomorrow's"
+        : `${dashboard.selectedDateShortLabel}`;
   const dayInlineLabel = isTodaySelected
     ? 'today'
     : dashboard.selectedDateShortLabel === 'Yesterday'
       ? 'yesterday'
-      : `on ${dashboard.selectedDateShortLabel}`;
+      : dashboard.selectedDateShortLabel === 'Tomorrow'
+        ? 'tomorrow'
+        : `on ${dashboard.selectedDateShortLabel}`;
+
+  const { todayDateOption, next7DaysOptions, pastDaysOptions } = useMemo(() => {
+    const todayOpt = dashboard.selectableDatesOverview.find((d) => d.isToday) ?? null;
+    const futureOpts = dashboard.selectableDatesOverview.filter((d) => d.isFuture);
+    const pastOpts = dashboard.selectableDatesOverview
+      .filter((d) => !d.isToday && !d.isFuture)
+      .reverse();
+    return {
+      todayDateOption: todayOpt,
+      next7DaysOptions: futureOpts,
+      pastDaysOptions: pastOpts,
+    };
+  }, [dashboard.selectableDatesOverview]);
 
   const usersById = useMemo(
     () => new Map(dashboard.accessibleUsers.map((u) => [u.uid, u])),
@@ -335,10 +353,14 @@ export function OverviewView({
                 id="dashboard-heading"
                 className="text-2xl font-semibold tracking-tight text-slate-900"
               >
-                {isTodaySelected ? "Today's Dashboard" : 'Field Dashboard'}
+                {isTodaySelected
+                  ? "Today's Dashboard"
+                  : isFutureDateSelected
+                    ? 'Upcoming Plan Dashboard'
+                    : 'Field Dashboard'}
               </h1>
 
-              {/* Date Picker Dropdown (Last 7 Days) */}
+              {/* Date Picker Dropdown (Today, Next 7 Days Plans, Previous 6 Days) */}
               <div
                 data-testid="dashboard-date-picker-bar"
                 className="inline-flex items-center gap-2"
@@ -347,7 +369,7 @@ export function OverviewView({
                   htmlFor="dashboard-date-select"
                   className="sr-only"
                 >
-                  Select dashboard date from last 7 days
+                  Select dashboard date from last 7 days or next 7 days
                 </label>
                 <div className="relative inline-flex items-center">
                   <Calendar
@@ -361,25 +383,58 @@ export function OverviewView({
                     onChange={(e) => handleSelectDate(e.target.value)}
                     className="pl-8 pr-7 py-1.5 font-mono text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:border-slate-400 focus:border-slate-600 focus:outline-none tabular-nums cursor-pointer"
                   >
-                    {[...dashboard.last7DaysOverview].reverse().map((day) => {
-                      const labelPrefix = day.isToday
-                        ? `Today · ${day.fullLabel}`
-                        : day.isYesterday
+                    {todayDateOption && (
+                      <optgroup label="Today">
+                        <option value={todayDateOption.dateIso}>
+                          Today · {todayDateOption.fullLabel}
+                          {todayDateOption.orderValue > 0
+                            ? ` (${formatCurrency(todayDateOption.orderValue)})`
+                            : todayDateOption.visitCount > 0
+                              ? ` (${todayDateOption.visitCount} visit${todayDateOption.visitCount === 1 ? '' : 's'})`
+                              : ''}
+                        </option>
+                      </optgroup>
+                    )}
+
+                    <optgroup label="Next 7 Days (Plans)">
+                      {next7DaysOptions.map((day) => {
+                        const labelPrefix = day.isTomorrow
+                          ? `Tomorrow · ${day.fullLabel}`
+                          : day.fullLabel;
+                        const activitySuffix =
+                          day.orderValue > 0
+                            ? ` (${formatCurrency(day.orderValue)})`
+                            : day.visitCount > 0
+                              ? ` (${day.visitCount} planned)`
+                              : '';
+                        return (
+                          <option key={day.dateIso} value={day.dateIso}>
+                            {labelPrefix}
+                            {activitySuffix}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+
+                    <optgroup label="Previous 6 Days">
+                      {pastDaysOptions.map((day) => {
+                        const labelPrefix = day.isYesterday
                           ? `Yesterday · ${day.fullLabel}`
                           : day.fullLabel;
-                      const activitySuffix =
-                        day.orderValue > 0
-                          ? ` (${formatCurrency(day.orderValue)})`
-                          : day.visitCount > 0
-                            ? ` (${day.visitCount} visit${day.visitCount === 1 ? '' : 's'})`
-                            : '';
-                      return (
-                        <option key={day.dateIso} value={day.dateIso}>
-                          {labelPrefix}
-                          {activitySuffix}
-                        </option>
-                      );
-                    })}
+                        const activitySuffix =
+                          day.orderValue > 0
+                            ? ` (${formatCurrency(day.orderValue)})`
+                            : day.visitCount > 0
+                              ? ` (${day.visitCount} visit${day.visitCount === 1 ? '' : 's'})`
+                              : '';
+                        return (
+                          <option key={day.dateIso} value={day.dateIso}>
+                            {labelPrefix}
+                            {activitySuffix}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
                   </select>
                 </div>
 
@@ -577,11 +632,15 @@ export function OverviewView({
               </span>
             </p>
             <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {summary.todayInProgressVisits > 0
-                ? `${summary.todayInProgressVisits} in progress · ${summary.todayScheduledVisits} scheduled`
-                : summary.todayScheduledVisits > 0
-                  ? `${summary.todayScheduledVisits} scheduled remaining`
-                  : `Completed ${dayInlineLabel}`}
+              {isFutureDateSelected
+                ? summary.todayTotalVisits > 0
+                  ? `${summary.todayScheduledVisits} planned ${dayInlineLabel}`
+                  : `No visits planned ${dayInlineLabel}`
+                : summary.todayInProgressVisits > 0
+                  ? `${summary.todayInProgressVisits} in progress · ${summary.todayScheduledVisits} scheduled`
+                  : summary.todayScheduledVisits > 0
+                    ? `${summary.todayScheduledVisits} scheduled remaining`
+                    : `Completed ${dayInlineLabel}`}
             </p>
           </button>
 
@@ -611,7 +670,9 @@ export function OverviewView({
               <p className="text-xs font-medium text-slate-500">
                 {isTodaySelected
                   ? 'Active Team Today'
-                  : `Active Team (${dashboard.selectedDateShortLabel})`}
+                  : isFutureDateSelected
+                    ? `Planned Team (${dashboard.selectedDateShortLabel})`
+                    : `Active Team (${dashboard.selectedDateShortLabel})`}
               </p>
               <p
                 data-testid="metric-active-team"
@@ -976,12 +1037,16 @@ export function OverviewView({
             {dashboard.routeBreakdown.length === 0 ? (
               <div className="py-8 px-4 border border-dashed border-slate-200 rounded-lg text-center">
                 <p className="text-xs font-medium text-slate-700">
-                  No route activity recorded {dayInlineLabel}
+                  {isFutureDateSelected
+                    ? `No route plans assigned ${dayInlineLabel}`
+                    : `No route activity recorded ${dayInlineLabel}`}
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
                   {isTodaySelected
                     ? 'Log a field visit or telephonic order to see live route totals here.'
-                    : 'Choose another date above or return to Today to log new visits.'}
+                    : isFutureDateSelected
+                      ? 'Assign visits for upcoming dates from Create Visit Log or Log Visit.'
+                      : 'Choose another date above or return to Today to log new visits.'}
                 </p>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -1079,7 +1144,8 @@ export function OverviewView({
                   id="team-today-heading"
                   className="text-base font-semibold text-slate-900"
                 >
-                  Self &amp; Subordinates — {dayHeadingPrefix} Activity
+                  Self &amp; Subordinates — {dayHeadingPrefix}{' '}
+                  {isFutureDateSelected ? 'Plan' : 'Activity'}
                 </h2>
                 <p className="text-xs text-slate-500">
                   Click any team member to filter KPIs, charts, and visits for{' '}
@@ -1142,7 +1208,11 @@ export function OverviewView({
                 <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <th className="py-2.5 px-3.5">Team Member</th>
                   <th className="py-2.5 px-3">
-                    {isTodaySelected ? "Today's Beat & Live GPS" : 'Route & Live GPS'}
+                    {isTodaySelected
+                      ? "Today's Beat & Live GPS"
+                      : isFutureDateSelected
+                        ? 'Planned Route & GPS'
+                        : 'Route & Live GPS'}
                   </th>
                   <th className="py-2.5 px-3 text-right">{dayHeadingPrefix} Visits</th>
                   <th className="py-2.5 px-3 text-right">{dayHeadingPrefix} Orders</th>
@@ -1219,7 +1289,11 @@ export function OverviewView({
                           <p className="text-xs text-slate-800 truncate max-w-[230px]">
                             {row.activeTodayRouteName ?? (
                               <span className="text-slate-400">
-                                {isTodaySelected ? 'Beat not selected' : 'No beat logged'}
+                                {isTodaySelected
+                                  ? 'Beat not selected'
+                                  : isFutureDateSelected
+                                    ? 'No plan assigned'
+                                    : 'No beat logged'}
                               </span>
                             )}
                           </p>
@@ -1333,7 +1407,9 @@ export function OverviewView({
                 id="today-route-heading"
                 className="text-base font-semibold text-slate-900"
               >
-                {dayHeadingPrefix} Visits &amp; Orders
+                {isFutureDateSelected
+                  ? `${dayHeadingPrefix} Assigned Visits`
+                  : `${dayHeadingPrefix} Visits & Orders`}
                 <span className="ml-2 font-mono text-xs font-normal text-slate-400 tabular-nums">
                   ({filteredDayVisits.length}
                   {filteredDayVisits.length !== dashboard.todayVisits.length
@@ -1482,7 +1558,9 @@ export function OverviewView({
                   <p className="text-sm font-medium text-slate-900">
                     {dealersById.size === 0
                       ? 'Your workspace is ready for Indian field records'
-                      : `No dealer visits logged ${dayInlineLabel} (${scopeTitleSuffix})`}
+                      : isFutureDateSelected
+                        ? `No dealer visits planned ${dayInlineLabel} (${scopeTitleSuffix})`
+                        : `No dealer visits logged ${dayInlineLabel} (${scopeTitleSuffix})`}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
                     {dealersById.size === 0
@@ -1491,7 +1569,9 @@ export function OverviewView({
                         : 'Add your first Dealer account to start logging field visits and orders in ₹ INR.'
                       : isTodaySelected
                         ? 'Add a field visit or telephonic order to start tracking today’s orders and check-ins.'
-                        : 'Select another date from the last 7 days above or return to Today.'}
+                        : isFutureDateSelected
+                          ? 'Select another date above, return to Today, or bulk assign visits in Create Visit Log.'
+                          : 'Select another date from the last 7 or next 7 days above or return to Today.'}
                   </p>
                   {dealersById.size === 0 ? (
                     <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1526,6 +1606,16 @@ export function OverviewView({
                           className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
                         >
                           <span>Back to Today</span>
+                        </button>
+                      )}
+                      {isFutureDateSelected && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('create-visit-log')}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
+                        >
+                          <Calendar className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Create Visit Log</span>
                         </button>
                       )}
                       <button

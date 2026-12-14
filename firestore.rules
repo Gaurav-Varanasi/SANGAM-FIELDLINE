@@ -170,6 +170,12 @@ service cloud.firestore {
         : null;
     }
 
+    function getDealerDataOrNull(dealerId) {
+      return isValidId(dealerId) && exists(/databases/$(database)/documents/dealers/$(dealerId))
+        ? get(/databases/$(database)/documents/dealers/$(dealerId)).data
+        : null;
+    }
+
     function isDirectReportOfSelf(uid) {
       let mgr = getUserDataOrNull(uid);
       return mgr != null && (
@@ -454,6 +460,84 @@ service cloud.firestore {
             isActiveProfileData(selfDoc) &&
             canFieldUserUpdateDealer(data, prev, selfDoc)
           );
+    }
+
+    function canAdminCreateVisit(data) {
+      return (
+        exists(/databases/$(database)/documents/dealers/$(data.dealerId)) ||
+        existsAfter(/databases/$(database)/documents/dealers/$(data.dealerId))
+      ) &&
+      (
+        data.routeId == '' ||
+        exists(/databases/$(database)/documents/routes/$(data.routeId)) ||
+        existsAfter(/databases/$(database)/documents/routes/$(data.routeId))
+      ) &&
+      (
+        data.hqId == '' ||
+        exists(/databases/$(database)/documents/hqs/$(data.hqId)) ||
+        existsAfter(/databases/$(database)/documents/hqs/$(data.hqId)) ||
+        (
+          exists(/databases/$(database)/documents/dealers/$(data.dealerId)) &&
+          'hqId' in get(/databases/$(database)/documents/dealers/$(data.dealerId)).data &&
+          get(/databases/$(database)/documents/dealers/$(data.dealerId)).data.hqId == data.hqId
+        )
+      );
+    }
+
+    function canFieldUserCreateVisitOnDealer(data, dlr) {
+      return dlr != null &&
+        (
+          data.routeId == '' ||
+          ('routeId' in dlr && dlr.routeId == data.routeId) ||
+          exists(/databases/$(database)/documents/routes/$(data.routeId))
+        ) &&
+        (
+          data.hqId == '' ||
+          ('hqId' in dlr && dlr.hqId == data.hqId) ||
+          exists(/databases/$(database)/documents/hqs/$(data.hqId))
+        ) &&
+        (
+          (
+            data.ownerId == request.auth.uid &&
+            (
+              ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
+              ('ownerId' in dlr && isSubordinateUid(dlr.ownerId)) ||
+              ('routeId' in dlr && dlr.routeId != '' && isAccessibleRouteId(dlr.routeId))
+            )
+          ) ||
+          (
+            data.ownerId != request.auth.uid &&
+            isSubordinateUid(data.ownerId) &&
+            (
+              ('ownerId' in dlr && dlr.ownerId == data.ownerId) ||
+              ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
+              ('ownerId' in dlr && isSubordinateUid(dlr.ownerId)) ||
+              ('routeId' in dlr && dlr.routeId != '' && isAccessibleRouteId(dlr.routeId))
+            )
+          )
+        );
+    }
+
+    function canNonRootCreateVisit(data) {
+      let selfDoc = getUserDataOrNull(request.auth.uid);
+      return (
+        (selfDoc != null && isAdminProfileData(selfDoc)) ||
+        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+      )
+        ? canAdminCreateVisit(data)
+        : (
+            isPasswordAuth() &&
+            selfDoc != null &&
+            isActiveProfileData(selfDoc) &&
+            canFieldUserCreateVisitOnDealer(data, getDealerDataOrNull(data.dealerId))
+          );
+    }
+
+    function canCreateVisit() {
+      let data = incoming();
+      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
+        ? canAdminCreateVisit(data)
+        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateVisit(data));
     }
 
     function incoming() {
@@ -844,7 +928,6 @@ service cloud.firestore {
       data.notes is string && data.notes.size() <= 2000 &&
       data.outcome is string && data.outcome.size() <= 500 &&
       isValidId(data.ownerId) &&
-      (data.ownerId == request.auth.uid || isAdmin() || isSubordinateUid(data.ownerId)) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -1249,27 +1332,11 @@ service cloud.firestore {
         isAdmin()
       );
 
-      allow create: if isActiveUser() &&
-        isValidId(visitId) &&
+      allow create: if isValidId(visitId) &&
         isValidVisit(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
-        (incoming().routeId == '' || exists(/databases/$(database)/documents/routes/$(incoming().routeId)) || existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))) &&
-        (
-          incoming().hqId == '' ||
-          exists(/databases/$(database)/documents/hqs/$(incoming().hqId)) ||
-          existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId)) ||
-          (
-            exists(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
-            'hqId' in get(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data &&
-            get(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.hqId == incoming().hqId
-          )
-        ) &&
-        (
-          isAdmin() ||
-          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId
-        );
+        canCreateVisit();
 
       allow update: if isActiveUser() &&
         isValidId(visitId) && (

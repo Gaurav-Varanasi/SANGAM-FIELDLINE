@@ -49,11 +49,14 @@ export interface DashboardSelectableDate {
   shortTabLabel: string;
   isToday: boolean;
   isYesterday: boolean;
+  isTomorrow: boolean;
+  isFuture: boolean;
 }
 
 export interface DashboardDayOverviewPoint extends DashboardSelectableDate {
   visitCount: number;
   completedCount: number;
+  scheduledCount: number;
   orderCount: number;
   orderValue: number;
 }
@@ -145,6 +148,8 @@ export interface TodayDashboardData {
   selectedDateLabel: string;
   selectedDateShortLabel: string;
   isTodaySelected: boolean;
+  isFutureDateSelected: boolean;
+  selectableDatesOverview: DashboardDayOverviewPoint[];
   last7DaysOverview: DashboardDayOverviewPoint[];
   accessibleUsers: UserProfile[];
   subordinateCount: number;
@@ -211,33 +216,63 @@ function formatDayMonth(isoDate: string): { weekdayShort: string; dayMonthShort:
   };
 }
 
+export const DASHBOARD_PAST_DAYS = 6;
+export const DASHBOARD_FUTURE_DAYS = 7;
+
+function buildSelectableDate(todayIso: string, offset: number): DashboardSelectableDate {
+  const dateIso = shiftIsoDate(todayIso, offset);
+  const { weekdayShort, dayMonthShort } = formatDayMonth(dateIso);
+  const isToday = offset === 0;
+  const isYesterday = offset === -1;
+  const isTomorrow = offset === 1;
+  const isFuture = offset > 0;
+  return {
+    dateIso,
+    weekdayShort,
+    dayMonthShort,
+    fullLabel: formatDashboardFullDate(dateIso),
+    shortTabLabel: isToday
+      ? 'Today'
+      : isYesterday
+        ? 'Yesterday'
+        : isTomorrow
+          ? 'Tomorrow'
+          : weekdayShort,
+    isToday,
+    isYesterday,
+    isTomorrow,
+    isFuture,
+  };
+}
+
+/**
+ * Returns the 14 selectable calendar dates from (today - 6 days) through
+ * (today + 7 days), ordered chronologically so users can review both the last
+ * 7 days of activity and the next 7 days of assigned visit plans.
+ */
+export function getSelectableDashboardDates(todayIso: string): DashboardSelectableDate[] {
+  const dates: DashboardSelectableDate[] = [];
+  for (let offset = -DASHBOARD_PAST_DAYS; offset <= DASHBOARD_FUTURE_DAYS; offset += 1) {
+    dates.push(buildSelectableDate(todayIso, offset));
+  }
+  return dates;
+}
+
 /**
  * Returns the 7 selectable calendar dates from (today - 6 days) through today,
  * ordered chronologically left-to-right ending with Today.
  */
 export function getSelectableLast7Days(todayIso: string): DashboardSelectableDate[] {
   const dates: DashboardSelectableDate[] = [];
-  for (let offset = -6; offset <= 0; offset += 1) {
-    const dateIso = shiftIsoDate(todayIso, offset);
-    const { weekdayShort, dayMonthShort } = formatDayMonth(dateIso);
-    const isToday = offset === 0;
-    const isYesterday = offset === -1;
-    dates.push({
-      dateIso,
-      weekdayShort,
-      dayMonthShort,
-      fullLabel: formatDashboardFullDate(dateIso),
-      shortTabLabel: isToday ? 'Today' : isYesterday ? 'Yesterday' : weekdayShort,
-      isToday,
-      isYesterday,
-    });
+  for (let offset = -DASHBOARD_PAST_DAYS; offset <= 0; offset += 1) {
+    dates.push(buildSelectableDate(todayIso, offset));
   }
   return dates;
 }
 
 /**
- * Ensures any selected date stays strictly inside the last 7 days window
- * [today - 6 days, today], defaulting to todayIso if omitted or out of range.
+ * Ensures any selected date stays strictly inside the dashboard window
+ * [today - 6 days, today + 7 days], defaulting to todayIso if omitted or out of range.
  */
 export function clampDashboardSelectedDate(
   selectedDateIso: string | undefined,
@@ -245,8 +280,9 @@ export function clampDashboardSelectedDate(
 ): string {
   const trimmed = (selectedDateIso ?? '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return todayIso;
-  const minIso = shiftIsoDate(todayIso, -6);
-  if (trimmed < minIso || trimmed > todayIso) return todayIso;
+  const minIso = shiftIsoDate(todayIso, -DASHBOARD_PAST_DAYS);
+  const maxIso = shiftIsoDate(todayIso, DASHBOARD_FUTURE_DAYS);
+  if (trimmed < minIso || trimmed > maxIso) return todayIso;
   return trimmed;
 }
 
@@ -354,10 +390,12 @@ export function buildTodayDashboardData(
 
   const selectedDateIso = clampDashboardSelectedDate(rawSelectedDateIso, todayIso);
   const isTodaySelected = selectedDateIso === todayIso;
-  const selectableDates = getSelectableLast7Days(todayIso);
+  const isFutureDateSelected = selectedDateIso > todayIso;
+  const selectableDates = getSelectableDashboardDates(todayIso);
   const selectedDateMeta =
     selectableDates.find((d) => d.dateIso === selectedDateIso) ??
-    selectableDates[selectableDates.length - 1];
+    selectableDates.find((d) => d.isToday) ??
+    selectableDates[0];
 
   const {
     authorizedUsers,
@@ -506,14 +544,16 @@ export function buildTodayDashboardData(
     .filter((v) => v.date === selectedDateIso && v.status !== 'Cancelled')
     .sort((a, b) => a.scheduledTime.localeCompare(b.scheduledTime));
 
-  // Build quick per-day summary across all 7 selectable dates for the date picker strip
+  // Build quick per-day summary across all selectable dates (past 6 days, today, next 7 days)
   const minWindowIso = selectableDates[0].dateIso;
+  const maxWindowIso = selectableDates[selectableDates.length - 1].dateIso;
   const overviewMap = new Map<string, DashboardDayOverviewPoint>();
   for (const dayMeta of selectableDates) {
     overviewMap.set(dayMeta.dateIso, {
       ...dayMeta,
       visitCount: 0,
       completedCount: 0,
+      scheduledCount: 0,
       orderCount: 0,
       orderValue: 0,
     });
@@ -522,7 +562,7 @@ export function buildTodayDashboardData(
     if (
       visit.status === 'Cancelled' ||
       visit.date < minWindowIso ||
-      visit.date > todayIso
+      visit.date > maxWindowIso
     ) {
       continue;
     }
@@ -530,15 +570,17 @@ export function buildTodayDashboardData(
     if (!bucket) continue;
     bucket.visitCount += 1;
     if (visit.status === 'Completed') bucket.completedCount += 1;
+    if (visit.status === 'Scheduled') bucket.scheduledCount += 1;
     const val = Number(visit.orderValue) || 0;
     if (val > 0) {
       bucket.orderCount += 1;
       bucket.orderValue = roundCurrency(bucket.orderValue + val);
     }
   }
-  const last7DaysOverview = selectableDates
+  const selectableDatesOverview = selectableDates
     .map((d) => overviewMap.get(d.dateIso))
     .filter((pt): pt is DashboardDayOverviewPoint => Boolean(pt));
+  const last7DaysOverview = selectableDatesOverview.filter((pt) => !pt.isFuture);
 
   const scopedDealers = dealers.filter((d) => targetUidSet.has(d.ownerId));
   const scopedFollowUps = authorizedFollowUps.filter((f) => targetUidSet.has(f.ownerId));
@@ -669,8 +711,12 @@ export function buildTodayDashboardData(
       ? 'Today'
       : selectedDateMeta.isYesterday
         ? 'Yesterday'
-        : selectedDateMeta.dayMonthShort,
+        : selectedDateMeta.isTomorrow
+          ? 'Tomorrow'
+          : selectedDateMeta.dayMonthShort,
     isTodaySelected,
+    isFutureDateSelected,
+    selectableDatesOverview,
     last7DaysOverview,
     accessibleUsers: authorizedUsers,
     subordinateCount,

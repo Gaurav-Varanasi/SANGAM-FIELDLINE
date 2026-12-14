@@ -195,9 +195,20 @@ test('validateVisitInput rejects missing fields and negative order values', () =
   });
   assert.ok(errors.dealerId);
   assert.ok(errors.date);
-  assert.ok(errors.scheduledTime);
+  assert.equal(errors.scheduledTime, undefined);
   assert.ok(errors.orderValue);
   assert.ok(errors.followUpDueDate);
+
+  const badTimeErrors = validateVisitInput({
+    dealerId: 'd1',
+    date: '2026-12-14',
+    scheduledTime: 'invalid',
+    purpose: 'Order Collection',
+    status: 'Scheduled',
+    orderValue: '0',
+    notes: '',
+  });
+  assert.ok(badTimeErrors.scheduledTime);
 });
 
 test('validateDealerInput requires routeId and valid cadence', () => {

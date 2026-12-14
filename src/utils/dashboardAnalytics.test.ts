@@ -7,6 +7,7 @@ import {
   filterAndSortTeamMemberRows,
   filterTodayDashboardVisits,
   formatDashboardFullDate,
+  getSelectableDashboardDates,
   getSelectableLast7Days,
   resolveDashboardTargetUids,
   shiftIsoDate,
@@ -479,19 +480,37 @@ describe('dashboardAnalytics', () => {
     assert.equal(sortedByCompleted[0].user.uid, 'mr-1'); // 2 completed visits
   });
 
-  it('generates 7 selectable dates ending today and clamps out-of-range dates', () => {
+  it('generates 14 selectable dates (past 6 days, today, next 7 days) and clamps out-of-range dates', () => {
     assert.equal(shiftIsoDate('2026-01-03', -6), '2025-12-28');
-    const crossYear = getSelectableLast7Days('2026-01-03');
-    assert.equal(crossYear.length, 7);
-    assert.equal(crossYear[0].dateIso, '2025-12-28');
-    assert.equal(crossYear[5].isYesterday, true);
-    assert.equal(crossYear[6].dateIso, '2026-01-03');
-    assert.equal(crossYear[6].isToday, true);
+    assert.equal(shiftIsoDate('2026-12-28', 7), '2027-01-04');
 
-    assert.equal(clampDashboardSelectedDate('2026-12-07', TODAY), '2026-12-07');
-    assert.equal(clampDashboardSelectedDate('2026-12-12', TODAY), '2026-12-12');
-    assert.equal(clampDashboardSelectedDate('2026-12-06', TODAY), TODAY); // older than 7 days -> clamped to today
-    assert.equal(clampDashboardSelectedDate('2026-12-14', TODAY), TODAY); // future -> clamped to today
+    const crossYearLast7 = getSelectableLast7Days('2026-01-03');
+    assert.equal(crossYearLast7.length, 7);
+    assert.equal(crossYearLast7[0].dateIso, '2025-12-28');
+    assert.equal(crossYearLast7[5].isYesterday, true);
+    assert.equal(crossYearLast7[6].dateIso, '2026-01-03');
+    assert.equal(crossYearLast7[6].isToday, true);
+
+    const crossYearWindow = getSelectableDashboardDates('2026-12-28');
+    assert.equal(crossYearWindow.length, 14);
+    assert.equal(crossYearWindow[0].dateIso, '2026-12-22');
+    assert.equal(crossYearWindow[5].isYesterday, true);
+    assert.equal(crossYearWindow[6].dateIso, '2026-12-28');
+    assert.equal(crossYearWindow[6].isToday, true);
+    assert.equal(crossYearWindow[6].isFuture, false);
+    assert.equal(crossYearWindow[7].dateIso, '2026-12-29');
+    assert.equal(crossYearWindow[7].isTomorrow, true);
+    assert.equal(crossYearWindow[7].isFuture, true);
+    assert.equal(crossYearWindow[7].shortTabLabel, 'Tomorrow');
+    assert.equal(crossYearWindow[13].dateIso, '2027-01-04');
+    assert.equal(crossYearWindow[13].isFuture, true);
+
+    assert.equal(clampDashboardSelectedDate('2026-12-07', TODAY), '2026-12-07'); // today - 6
+    assert.equal(clampDashboardSelectedDate('2026-12-12', TODAY), '2026-12-12'); // yesterday
+    assert.equal(clampDashboardSelectedDate('2026-12-14', TODAY), '2026-12-14'); // tomorrow (+1)
+    assert.equal(clampDashboardSelectedDate('2026-12-20', TODAY), '2026-12-20'); // today + 7
+    assert.equal(clampDashboardSelectedDate('2026-12-06', TODAY), TODAY); // older than -6 -> clamped to today
+    assert.equal(clampDashboardSelectedDate('2026-12-21', TODAY), TODAY); // beyond +7 -> clamped to today
     assert.equal(clampDashboardSelectedDate('invalid', TODAY), TODAY);
   });
 
@@ -585,6 +604,162 @@ describe('dashboardAnalytics', () => {
     const mr2Row = oldestAllowed.teamRows.find((r) => r.user.uid === 'mr-2')!;
     assert.equal(mr2Row.todayOrderValue, 8000);
     assert.equal(mr2Row.activeTodayRouteName, 'RT-02 · Lanka Chowk');
+  });
+
+  it('allows selecting dates in the next 7 days to inspect assigned visit plans for self and subordinates', () => {
+    const tomorrow = shiftIsoDate(TODAY, 1); // 2026-12-14
+    const dayPlus7 = shiftIsoDate(TODAY, 7); // 2026-12-20
+    const dayPlus8 = shiftIsoDate(TODAY, 8); // 2026-12-21 (outside window)
+
+    const visitsWithFuturePlans: Visit[] = [
+      ...VISITS,
+      makeVisit({
+        id: 'v-tomorrow-mr1',
+        ownerId: 'mr-1',
+        dealerId: 'd-1',
+        routeId: 'r-1',
+        date: tomorrow,
+        scheduledTime: '09:30',
+        status: 'Scheduled',
+        purpose: 'Order Collection',
+        orderValue: 0,
+      }),
+      makeVisit({
+        id: 'v-tomorrow-mr2',
+        ownerId: 'mr-2',
+        dealerId: 'd-2',
+        routeId: 'r-2',
+        date: tomorrow,
+        scheduledTime: '11:00',
+        status: 'Scheduled',
+        purpose: 'New Lineup Pitch',
+        orderValue: 0,
+      }),
+      makeVisit({
+        id: 'v-day7-mr1',
+        ownerId: 'mr-1',
+        dealerId: 'd-1',
+        routeId: 'r-1',
+        date: dayPlus7,
+        scheduledTime: '10:00',
+        status: 'Scheduled',
+        purpose: 'Payment Follow-up',
+        orderValue: 0,
+      }),
+      makeVisit({
+        id: 'v-day8-mr1',
+        ownerId: 'mr-1',
+        dealerId: 'd-1',
+        routeId: 'r-1',
+        date: dayPlus8,
+        scheduledTime: '10:00',
+        status: 'Scheduled',
+        purpose: 'Stock Audit',
+        orderValue: 0,
+      }),
+      makeVisit({
+        id: 'v-tomorrow-cancelled',
+        ownerId: 'mr-1',
+        dealerId: 'd-1',
+        routeId: 'r-1',
+        date: tomorrow,
+        scheduledTime: '16:00',
+        status: 'Cancelled',
+        orderValue: 0,
+      }),
+    ];
+
+    // 1. MR viewing Tomorrow sees strictly their own assigned plan
+    const mr1 = USERS.find((u) => u.uid === 'mr-1')!;
+    const mrTomorrow = buildTodayDashboardData({
+      todayIso: TODAY,
+      selectedDateIso: tomorrow,
+      currentUser: mr1,
+      isAdmin: false,
+      accessibleUsers: USERS,
+      visits: visitsWithFuturePlans,
+      dealers: DEALERS,
+      routes: ROUTES,
+      followUps: FOLLOW_UPS,
+      dailyVisitGoal: 5,
+      scopeMode: 'all',
+      nowMs: NOW_MS,
+    });
+
+    assert.equal(mrTomorrow.selectedDateIso, tomorrow);
+    assert.equal(mrTomorrow.isTodaySelected, false);
+    assert.equal(mrTomorrow.isFutureDateSelected, true);
+    assert.equal(mrTomorrow.selectedDateShortLabel, 'Tomorrow');
+    assert.equal(mrTomorrow.summary.todayTotalVisits, 1);
+    assert.equal(mrTomorrow.summary.todayScheduledVisits, 1);
+    assert.equal(mrTomorrow.summary.todayCompletedVisits, 0);
+    assert.equal(mrTomorrow.todayVisits.length, 1);
+    assert.equal(mrTomorrow.todayVisits[0].id, 'v-tomorrow-mr1');
+
+    // Overview includes all 14 dates with planned visit counts for future dates (excluding cancelled & +8)
+    assert.equal(mrTomorrow.selectableDatesOverview.length, 14);
+    assert.equal(
+      mrTomorrow.selectableDatesOverview.find((d) => d.dateIso === tomorrow)?.visitCount,
+      1
+    );
+    assert.equal(
+      mrTomorrow.selectableDatesOverview.find((d) => d.dateIso === tomorrow)?.scheduledCount,
+      1
+    );
+    assert.equal(
+      mrTomorrow.selectableDatesOverview.find((d) => d.dateIso === dayPlus7)?.visitCount,
+      1
+    );
+    assert.equal(
+      mrTomorrow.selectableDatesOverview.some((d) => d.dateIso === dayPlus8),
+      false
+    );
+
+    // 2. ASM viewing Tomorrow sees both reporting MRs' planned visits and inferred planned routes
+    const asm = USERS.find((u) => u.uid === 'asm-1')!;
+    const asmTomorrow = buildTodayDashboardData({
+      todayIso: TODAY,
+      selectedDateIso: tomorrow,
+      currentUser: asm,
+      isAdmin: false,
+      accessibleUsers: USERS,
+      visits: visitsWithFuturePlans,
+      dealers: DEALERS,
+      routes: ROUTES,
+      followUps: FOLLOW_UPS,
+      dailyVisitGoal: 5,
+      scopeMode: 'all',
+      nowMs: NOW_MS,
+    });
+
+    assert.equal(asmTomorrow.isFutureDateSelected, true);
+    assert.equal(asmTomorrow.summary.todayTotalVisits, 2);
+    assert.equal(asmTomorrow.summary.todayScheduledVisits, 2);
+    assert.equal(asmTomorrow.summary.activeTeamCount, 2);
+    const asmMr2Row = asmTomorrow.teamRows.find((r) => r.user.uid === 'mr-2')!;
+    assert.equal(asmMr2Row.todayScheduledVisits, 1);
+    assert.equal(asmMr2Row.activeTodayRouteName, 'RT-02 · Lanka Chowk');
+
+    // 3. Selecting Today + 7 days shows the 7th day plan cleanly
+    const mrDay7 = buildTodayDashboardData({
+      todayIso: TODAY,
+      selectedDateIso: dayPlus7,
+      currentUser: mr1,
+      isAdmin: false,
+      accessibleUsers: USERS,
+      visits: visitsWithFuturePlans,
+      dealers: DEALERS,
+      routes: ROUTES,
+      followUps: FOLLOW_UPS,
+      dailyVisitGoal: 5,
+      scopeMode: 'all',
+      nowMs: NOW_MS,
+    });
+    assert.equal(mrDay7.selectedDateIso, dayPlus7);
+    assert.equal(mrDay7.isFutureDateSelected, true);
+    assert.equal(mrDay7.selectedDateShortLabel, '20 Dec');
+    assert.equal(mrDay7.todayVisits.length, 1);
+    assert.equal(mrDay7.todayVisits[0].id, 'v-day7-mr1');
   });
 });
 

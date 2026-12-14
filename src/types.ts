@@ -46,6 +46,7 @@ export type ProductStatus = 'Active' | 'Discontinued';
 export type NavSection =
   | 'overview'
   | 'visits'
+  | 'create-visit-log'
   | 'dealers'
   | 'map'
   | 'followups'
@@ -246,7 +247,7 @@ export interface VisitFormInput {
   dealerId: string;
   assignedOwnerId?: string;
   date: string;
-  scheduledTime: string;
+  scheduledTime?: string;
   purpose: VisitPurpose;
   status: VisitStatus;
   orderValue: string;

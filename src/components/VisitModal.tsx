@@ -78,7 +78,6 @@ export function VisitModal({
   const [dealerSearch, setDealerSearch] = useState('');
   const [unscheduledOnly, setUnscheduledOnly] = useState(true);
   const [date, setDate] = useState(todayIso);
-  const [scheduledTime, setScheduledTime] = useState('15:00');
   const [purpose, setPurpose] = useState<VisitPurpose>('Order Collection');
   const [status, setStatus] = useState<VisitStatus>('Scheduled');
   const [orderValue, setOrderValue] = useState('');
@@ -157,7 +156,6 @@ export function VisitModal({
       setUnscheduledOnly(!initialDealerId);
       setDealerId(initialDealerId ?? '');
       setDate(todayIso);
-      setScheduledTime(isTelephonicMode ? getCurrentTimeHHMM() : '15:00');
       setPurpose(isTelephonicMode ? 'Telephonic Order' : 'Order Collection');
       setStatus(isTelephonicMode ? 'Completed' : 'Scheduled');
       setOrderValue('');
@@ -318,7 +316,7 @@ export function VisitModal({
       assignedOwnerId:
         canAssignOthers && assignedOwnerId !== 'all' ? assignedOwnerId : undefined,
       date,
-      scheduledTime,
+      scheduledTime: getCurrentTimeHHMM(),
       purpose: isTelephonicMode ? 'Telephonic Order' : purpose,
       status,
       orderValue: resolvedOrderValue,
@@ -698,7 +696,7 @@ export function VisitModal({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label
                 htmlFor="visit-date"
@@ -719,31 +717,6 @@ export function VisitModal({
               {errors.date && <p className="mt-1 text-xs text-red-600">{errors.date}</p>}
             </div>
 
-            <div>
-              <label
-                htmlFor="visit-time"
-                className="block text-xs font-medium text-slate-700 mb-1"
-              >
-                {isTelephonicMode ? 'Call Time' : 'Time'}
-              </label>
-              <input
-                id="visit-time"
-                type="time"
-                value={scheduledTime}
-                onChange={(e) => {
-                  setScheduledTime(e.target.value);
-                  if (errors.scheduledTime)
-                    setErrors((prev) => ({ ...prev, scheduledTime: '' }));
-                }}
-                className="w-full px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
-              />
-              {errors.scheduledTime && (
-                <p className="mt-1 text-xs text-red-600">{errors.scheduledTime}</p>
-              )}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label
                 htmlFor="visit-purpose"

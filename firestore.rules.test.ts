@@ -54,7 +54,10 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     rules.includes('existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))') ||
       rules.includes('existsAfter(/databases/$(database)/documents/routes/$(data.routeId))')
   );
-  assert.ok(rules.includes('existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId))'));
+  assert.ok(
+    rules.includes('existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId))') ||
+      rules.includes('existsAfter(/databases/$(database)/documents/dealers/$(data.dealerId))')
+  );
 
   // 6. Terminal state locking on visits
   assert.ok(rules.includes("existing().status in ['Scheduled', 'In Progress']"));
@@ -221,10 +224,9 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(rules.includes('function isValidOptionalHierarchy(data, selfUid)'));
   assert.ok(
     visitsBlock.includes('isSubordinateUid(resource.data.ownerId)') &&
-      visitsBlock.includes(
-        'getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId'
-      ),
-    'Visits must allow supervisors to list and schedule visits for verified subordinates only on subordinate dealers'
+      visitsBlock.includes('canCreateVisit()') &&
+      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr)'),
+    'Visits must allow supervisors to list and schedule visits for self and verified subordinates on accessible dealers/routes'
   );
 
   // 20. Ayurvedic product categories and Trade Price / GST / Trade Price with Tax validation
@@ -426,6 +428,15 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
       rules.includes("!('createdAt' in changed)") &&
       dealersBlock.includes('isValidDealerFieldUpdate(incoming(), existing())'),
     'Dealers update rule must validate changed fields via isValidDealerFieldUpdate so edits on older dealer records never fail on untouched legacy fields'
+  );
+
+  // 38. Bulk & single visit creation for self and subordinates via lazy low-read canCreateVisit() helper
+  assert.ok(
+    rules.includes('function getDealerDataOrNull(dealerId)') &&
+      rules.includes('function canCreateVisit()') &&
+      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr)') &&
+      visitsBlock.includes('canCreateVisit()'),
+    'Visits create rule must use lazy low-read canCreateVisit() so bulk and single visit assignments for self and subordinates stay under Firestore read limits'
   );
 });
 

@@ -175,7 +175,9 @@ import { SelfProfileModal } from './components/SelfProfileModal';
 import { Sidebar } from './components/Sidebar';
 import { OverviewView } from './components/OverviewView';
 import { VisitsView } from './components/VisitsView';
+import { CreateVisitLogView } from './components/CreateVisitLogView';
 import { DealersView } from './components/DealersView';
+import { BulkVisitBatchItem } from './utils/bulkVisitLog';
 import { FollowUpsView } from './components/FollowUpsView';
 import { AdminConsoleView, AdminTab } from './components/AdminConsoleView';
 import {
@@ -233,6 +235,7 @@ import { GMP_QUOTA_EVENT } from './utils/mapsHelpers';
 const SECTION_LABELS: Record<NavSection, string> = {
   overview: 'Dashboard',
   visits: 'Visits',
+  'create-visit-log': 'Create Visit Log',
   dealers: 'Dealers',
   map: 'Field Map',
   followups: 'Follow-ups',
@@ -4966,7 +4969,9 @@ export default function App() {
         routeId: dealer.routeId,
         hqId: dealer.hqId,
         date: input.date,
-        scheduledTime: input.scheduledTime,
+        scheduledTime: /^\d{2}:\d{2}$/.test((input.scheduledTime ?? '').trim())
+          ? (input.scheduledTime ?? '').trim()
+          : nowTime,
         purpose: input.purpose,
         status: input.status,
         checkInTime:
@@ -5051,6 +5056,104 @@ export default function App() {
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleCreateBulkVisits = async (
+    items: BulkVisitBatchItem[]
+  ): Promise<{ createdCount: number }> => {
+    if (!authUser || !profile || items.length === 0) {
+      return { createdCount: 0 };
+    }
+    const usersPool = isAdmin ? allUsers : accessibleUsers;
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const nowTime = getCurrentTimeHHMM();
+    const firstItem = items[0];
+    const requestedOwner = firstItem.ownerId || authUser.uid;
+    const ownerAllowed = canScheduleVisitFor(
+      profile,
+      requestedOwner,
+      usersPool,
+      isAdmin
+    );
+    const resolvedOwnerUid = ownerAllowed ? requestedOwner : authUser.uid;
+    const assigneeProfile = usersPool.find((u) => u.uid === resolvedOwnerUid);
+
+    const CHUNK_SIZE = 400;
+    let createdCount = 0;
+    let lastPath = 'visits/bulk';
+
+    try {
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        const chunk = items.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (let idx = 0; idx < chunk.length; idx += 1) {
+          const item = chunk[idx];
+          const dealer = dealersById.get(item.dealerId);
+          if (!dealer) continue;
+
+          const visitId = `${makeDocId('vis')}_${idx}`;
+          lastPath = `visits/${visitId}`;
+          const safeRouteId =
+            dealer.routeId && validIdRe.test(dealer.routeId.trim())
+              ? dealer.routeId.trim()
+              : '';
+          const safeHqId =
+            dealer.hqId && validIdRe.test(dealer.hqId.trim())
+              ? dealer.hqId.trim()
+              : '';
+          const itemOwner = canScheduleVisitFor(
+            profile,
+            item.ownerId || resolvedOwnerUid,
+            usersPool,
+            isAdmin
+          )
+            ? item.ownerId || resolvedOwnerUid
+            : authUser.uid;
+
+          batch.set(doc(db, 'visits', visitId), {
+            dealerId: dealer.id,
+            routeId: safeRouteId,
+            hqId: safeHqId,
+            date: item.date,
+            scheduledTime: nowTime,
+            purpose: item.purpose,
+            status: item.status,
+            checkInTime:
+              item.status === 'In Progress' || item.status === 'Completed'
+                ? nowTime
+                : '',
+            checkOutTime: item.status === 'Completed' ? nowTime : '',
+            orderValue: 0,
+            orderItems: [],
+            discountType: 'percent',
+            discountPercent: 0,
+            discountAmount: 0,
+            notes: sanitizeText(item.notes, FIELD_LIMITS.visitNotes),
+            outcome: '',
+            ownerId: itemOwner,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          createdCount += 1;
+        }
+        await batch.commit();
+      }
+
+      const assigneeLabel = assigneeProfile?.displayName || profile.displayName;
+      setToastMessage(
+        `Created ${createdCount} visit${createdCount === 1 ? '' : 's'} for ${assigneeLabel} on ${firstItem.date}.`
+      );
+      return { createdCount };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, lastPath, {
+        actorRole: profile.role,
+        isAdmin,
+        requestedOwner,
+        resolvedOwnerUid,
+        batchCount: items.length,
+        date: firstItem.date,
+      });
     }
   };
 
@@ -6545,6 +6648,7 @@ export default function App() {
         <main
           className={`flex-1 px-6 lg:px-10 py-6 lg:py-8 w-full mx-auto ${
             activeSection === 'overview' ||
+            activeSection === 'create-visit-log' ||
             activeSection === 'admin' ||
             activeSection === 'reports' ||
             activeSection === 'pricelist'
@@ -6555,6 +6659,7 @@ export default function App() {
           {!isAdmin &&
             hasSubordinates &&
             activeSection !== 'overview' &&
+            activeSection !== 'create-visit-log' &&
             activeSection !== 'admin' &&
             activeSection !== 'reports' &&
             activeSection !== 'pricelist' && (
@@ -6598,6 +6703,7 @@ export default function App() {
 
           {isAdmin &&
             activeSection !== 'overview' &&
+            activeSection !== 'create-visit-log' &&
             activeSection !== 'admin' &&
             activeSection !== 'reports' &&
             activeSection !== 'pricelist' &&
@@ -6748,6 +6854,30 @@ export default function App() {
               onOpenMonthlySummary={() => setMonthlySummaryModalOpen(true)}
               onOpenNewVisit={() => openNewVisitModal()}
               onOpenTelephonicOrder={() => openTelephonicOrderModal()}
+            />
+          )}
+
+          {activeSection === 'create-visit-log' && (
+            <CreateVisitLogView
+              todayIso={todayIso}
+              currentUser={profile}
+              isAdmin={isAdmin}
+              schedulableUsers={
+                isAdmin
+                  ? [
+                      profile,
+                      ...allUsers.filter(
+                        (u) => u.uid !== profile.uid && isFieldRole(u)
+                      ),
+                    ]
+                  : accessibleUsers
+              }
+              routes={isAdmin ? routes : selectableRoutes}
+              dealers={dealers}
+              visits={visits}
+              activeDailyRoute={!isAdmin ? activeDailyRoute : null}
+              onCreateBulkVisits={handleCreateBulkVisits}
+              onNavigateToVisits={() => setActiveSection('visits')}
             />
           )}
 

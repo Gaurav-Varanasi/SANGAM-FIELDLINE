@@ -512,8 +512,9 @@ export function validateVisitInput(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date.trim())) {
     errors.date = 'Choose a valid visit date.';
   }
-  if (!/^\d{2}:\d{2}$/.test(input.scheduledTime.trim())) {
-    errors.scheduledTime = 'Enter a scheduled time.';
+  const trimmedTime = (input.scheduledTime ?? '').trim();
+  if (trimmedTime !== '' && !/^\d{2}:\d{2}$/.test(trimmedTime)) {
+    errors.scheduledTime = 'Enter a valid time (HH:MM).';
   }
   if (input.orderValue.trim() !== '') {
     const parsed = Number(input.orderValue);
