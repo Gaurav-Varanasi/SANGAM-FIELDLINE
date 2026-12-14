@@ -1,0 +1,956 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Salesperson account profile mapped to an HQ and assigned field routes.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Full display name of the salesperson."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Verified account email address."
+        },
+        "hqId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Assigned Headquarters document ID (empty if unassigned)."
+        },
+        "hqName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Denormalized HQ display name."
+        },
+        "assignedRouteIds": {
+          "type": "array",
+          "description": "Bounded list (max 20) of Route IDs mapped to this salesperson."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["MR", "ASM", "ZSM", "ADMIN", "rep", "manager"],
+          "description": "Access role (MR, ASM, ZSM, ADMIN; legacy rep/manager supported); users cannot self-escalate."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "blocked"],
+          "description": "Account access status controlled exclusively by admins."
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional UID of the direct reporting manager (e.g., ASM for MR, ZSM for ASM, ADMIN for ZSM)."
+        },
+        "managerName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Optional denormalized display name of the direct reporting manager."
+        },
+        "supervisorIds": {
+          "type": "array",
+          "description": "Bounded list (max 5) of ancestor supervisor UIDs for hierarchical reporting and visit scheduling."
+        },
+        "lastKnownLat": {
+          "type": "number",
+          "description": "Optional last-known GPS latitude (-90 to 90) shared by the salesperson."
+        },
+        "lastKnownLng": {
+          "type": "number",
+          "description": "Optional last-known GPS longitude (-180 to 180) shared by the salesperson."
+        },
+        "lastKnownAccuracyMeters": {
+          "type": "number",
+          "description": "Optional GPS accuracy radius in meters (0 to 50000)."
+        },
+        "lastKnownUpdatedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when last-known GPS location was recorded (empty if cleared)."
+        },
+        "lastKnownSource": {
+          "type": "string",
+          "enum": ["manual", "checkin", "auto", ""],
+          "description": "How the last-known location was captured."
+        },
+        "lastKnownContext": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Short context note such as manual GPS share or dealer visit check-in."
+        },
+        "dailyRouteDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "ISO date (YYYY-MM-DD) for which the salesperson selected their daily visit route (empty if cleared)."
+        },
+        "dailyRouteId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Selected Route document ID for the salesperson's daily field beat (empty if cleared)."
+        },
+        "dailyRouteName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Denormalized display name of the selected daily visit route."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "hqId",
+        "hqName",
+        "assignedRouteIds",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HQ": {
+      "title": "HQ",
+      "description": "Headquarters base office mapped to salespeople and routes.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "description": "Short HQ identifier code such as HQ-WEST-01."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Headquarters display name."
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Headquarters city."
+        },
+        "state": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "State or region."
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Street address of the HQ office."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this HQ record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "city",
+        "state",
+        "address",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Route": {
+      "title": "Route",
+      "description": "Field sales route replacing Territory, linked to an HQ and mapped to a salesperson.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "description": "Route code such as RT-101."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Route name such as Silicon Valley Loop."
+        },
+        "hqId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent HQ document ID."
+        },
+        "hqName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "assignedUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the salesperson mapped to this route."
+        },
+        "assignedUserName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "visitDay": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Primary scheduled beat day (e.g., Monday, Friday, Flexible)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Paused"]
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "hqId",
+        "hqName",
+        "assignedUserId",
+        "assignedUserName",
+        "visitDay",
+        "status",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Dealer": {
+      "title": "Dealer",
+      "description": "Dealer account assigned to a specific Route and HQ.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "contactName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "latitude": {
+          "type": "number",
+          "description": "Optional user-captured or manually entered GPS latitude (-90 to 90)."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "Optional user-captured or manually entered GPS longitude (-180 to 180)."
+        },
+        "routeId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Assigned Route document ID (empty if awaiting Admin route assignment)."
+        },
+        "routeName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "hqId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Assigned HQ document ID (empty if unassigned)."
+        },
+        "hqName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["Platinum", "Gold", "Standard"]
+        },
+        "creditStatus": {
+          "type": "string",
+          "enum": ["Good", "Review"]
+        },
+        "visitCadenceDays": {
+          "type": "number"
+        },
+        "productIds": {
+          "type": "array",
+          "description": "Bounded list (max 50) of Product document IDs used/stocked by this dealer."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "contactName",
+        "phone",
+        "email",
+        "city",
+        "address",
+        "routeId",
+        "routeName",
+        "hqId",
+        "hqName",
+        "tier",
+        "creditStatus",
+        "visitCadenceDays",
+        "notes",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Visit": {
+      "title": "Visit",
+      "description": "Dealer field visit logged by a salesperson along a Route.",
+      "type": "object",
+      "properties": {
+        "dealerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "routeId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Route document ID inherited from the dealer (empty if dealer is awaiting route assignment)."
+        },
+        "hqId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "HQ document ID inherited from the dealer (empty if unassigned)."
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "scheduledTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "purpose": {
+          "type": "string",
+          "enum": [
+            "Quarterly Review",
+            "Order Collection",
+            "Telephonic Order",
+            "Stock Audit",
+            "New Lineup Pitch",
+            "Display Inspection",
+            "Payment Follow-up"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Scheduled", "In Progress", "Completed", "Cancelled"]
+        },
+        "checkInTime": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "checkOutTime": {
+          "type": "string",
+          "maxLength": 5
+        },
+        "orderValue": {
+          "type": "number"
+        },
+        "orderItems": {
+          "type": "array",
+          "description": "Bounded list (max 50) of product order line items (productId, productCode, productName, packSize, quantity, optional freeQuantity, unitPrice [Trade Price], optional gstPercent, optional taxableAmount, optional gstAmount, lineTotal [incl. GST]) whose sum minus order discount auto-calculates orderValue."
+        },
+        "discountType": {
+          "type": "string",
+          "enum": ["percent", "amount"],
+          "description": "Optional order-level discount mode applied after Total (Trade Value + GST)."
+        },
+        "discountPercent": {
+          "type": "number",
+          "description": "Optional order-level discount percentage (0 to 100)."
+        },
+        "discountAmount": {
+          "type": "number",
+          "description": "Optional order-level discount amount in INR deducted from Gross Total."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "outcome": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "dealerId",
+        "routeId",
+        "hqId",
+        "date",
+        "scheduledTime",
+        "purpose",
+        "status",
+        "checkInTime",
+        "checkOutTime",
+        "orderValue",
+        "notes",
+        "outcome",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FollowUp": {
+      "title": "FollowUp",
+      "description": "Action item or commitment tied to a dealer and salesperson.",
+      "type": "object",
+      "properties": {
+        "dealerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visitId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["High", "Normal"]
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "completedDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "dealerId",
+        "visitId",
+        "title",
+        "dueDate",
+        "priority",
+        "completed",
+        "completedDate",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Organization-wide field operations settings configured in the Admin Console.",
+      "type": "object",
+      "properties": {
+        "dailyVisitGoal": {
+          "type": "number",
+          "description": "Target number of completed dealer visits per day (integer 1-50)."
+        },
+        "eodAutoSyncEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic End-of-Day Excel/Sheets sync is enabled."
+        },
+        "eodAutoSyncTime": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$",
+          "description": "Local 24-hour HH:MM time when End-of-Day auto-sync triggers (e.g. 20:00)."
+        },
+        "eodAutoSyncTarget": {
+          "type": "string",
+          "enum": ["excel", "sheets", "both"],
+          "description": "Destination for End-of-Day auto-sync: Excel .xlsx download, Google Sheets push, or both."
+        },
+        "eodLastSyncedDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+          "description": "Local YYYY-MM-DD date of the last completed End-of-Day auto-sync."
+        },
+        "eodLastSyncedAt": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Human-readable timestamp of the last completed End-of-Day auto-sync."
+        },
+        "eodLastSyncSummary": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Short summary of the last completed End-of-Day auto-sync run."
+        },
+        "monthlyArchiveEnabled": {
+          "type": "boolean",
+          "description": "Whether the active-working-month free-tier storage policy (archive prior months to Google Sheets) is enabled."
+        },
+        "monthlyArchiveLastMonth": {
+          "type": "string",
+          "maxLength": 7,
+          "pattern": "^(\\d{4}-(0[1-9]|1[0-2]))?$",
+          "description": "Most recent prior YYYY-MM month archived to Google Sheets."
+        },
+        "monthlyArchiveLastAt": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Human-readable timestamp of the last completed month-end archive."
+        },
+        "monthlyArchiveLastSummary": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Short summary of the last completed month-end archive to Google Sheets."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who last updated workspace settings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings were last updated."
+        }
+      },
+      "required": [
+        "dailyVisitGoal",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Admin-created pre-registration record mapping an invited user's Google email to their initial role, HQ, and active/blocked status.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Lowercase Google email address for the invited user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Full display name entered by the admin."
+        },
+        "hqId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Pre-assigned HQ document ID (empty if auto-assigned on first login)."
+        },
+        "hqName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Denormalized HQ display name."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["MR", "ASM", "ZSM", "ADMIN", "rep", "manager"],
+          "description": "Pre-assigned workspace role (MR, ASM, ZSM, ADMIN; legacy rep/manager supported)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "blocked"],
+          "description": "Whether the invited email is permitted or blocked on sign-in."
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional pre-assigned reporting manager UID."
+        },
+        "managerName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Optional denormalized display name of the pre-assigned reporting manager."
+        },
+        "supervisorIds": {
+          "type": "array",
+          "description": "Optional bounded list (max 5) of ancestor supervisor UIDs."
+        },
+        "invitedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who created this invite."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "hqId",
+        "hqName",
+        "role",
+        "status",
+        "invitedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Append-only audit log entry recording every edit made by an admin in the Admin Console.",
+      "type": "object",
+      "properties": {
+        "entityType": {
+          "type": "string",
+          "enum": ["user", "invite", "hq", "route", "dealer", "visit", "product", "settings"],
+          "description": "Category of the edited resource."
+        },
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the affected entity."
+        },
+        "entityName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Human-readable name of the edited entity at the time of edit."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["create", "update", "delete", "block", "unblock"],
+          "description": "Type of administrative action performed."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Short summary of the change."
+        },
+        "changes": {
+          "type": "array",
+          "description": "Bounded list (max 15) of field-level before/after diff strings."
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who made the edit."
+        },
+        "actorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the admin who made the edit."
+        },
+        "actorEmail": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Email address of the admin who made the edit."
+        },
+        "occurredAtIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40,
+          "description": "Client ISO timestamp for immediate chronological display."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when audit entry was recorded."
+        }
+      },
+      "required": [
+        "entityType",
+        "entityId",
+        "entityName",
+        "action",
+        "summary",
+        "changes",
+        "actorUid",
+        "actorName",
+        "actorEmail",
+        "occurredAtIso",
+        "createdAt"
+      ]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Pharmaceutical product catalog item mapped to dealers.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "description": "Unique product SKU/code such as PRD-101."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Product name."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Aasav - Aarisht",
+            "Churan",
+            "Vati",
+            "Awaleh",
+            "Oil",
+            "Kwatha",
+            "Tablet",
+            "Capsule",
+            "Syrup",
+            "Injection",
+            "Ointment",
+            "Drops",
+            "Powder",
+            "Other"
+          ],
+          "description": "Dosage form or Ayurvedic/pharmaceutical product category."
+        },
+        "packSize": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Packaging unit such as 450 ml Bottle, 100 g Jar, or 10x10 Strip."
+        },
+        "mrp": {
+          "type": "number",
+          "description": "Maximum retail price or unit rate in INR (0 to 10000000)."
+        },
+        "tradePrice": {
+          "type": "number",
+          "description": "Base trade price before GST in INR (0 to 10000000)."
+        },
+        "gstPercent": {
+          "type": "number",
+          "description": "Applicable GST percentage (0 to 100)."
+        },
+        "tradePriceWithTax": {
+          "type": "number",
+          "description": "Auto-calculated trade price inclusive of GST in INR (tradePrice * (1 + gstPercent / 100), 0 to 20000000)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Discontinued"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional composition or usage notes."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "category",
+        "packSize",
+        "mrp",
+        "status",
+        "notes",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Salesperson account profile with mapped HQ, Route IDs, role, and access status."
+    },
+    "/userInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/UserInvite" },
+      "description": "Admin pre-registered user accounts keyed deterministically by normalized email."
+    },
+    "/hqs/{hqId}": {
+      "schema": { "$ref": "#/entities/HQ" },
+      "description": "Headquarters directory mapped to salespeople."
+    },
+    "/routes/{routeId}": {
+      "schema": { "$ref": "#/entities/Route" },
+      "description": "Field routes linked to an HQ and mapped to a salesperson."
+    },
+    "/dealers/{dealerId}": {
+      "schema": { "$ref": "#/entities/Dealer" },
+      "description": "Dealer accounts assigned to Routes and HQs, with mapped productIds."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Shared company pharmaceutical product catalog managed by admins and mapped to dealers."
+    },
+    "/visits/{visitId}": {
+      "schema": { "$ref": "#/entities/Visit" },
+      "description": "Field visits recorded by salespeople."
+    },
+    "/followUps/{followUpId}": {
+      "schema": { "$ref": "#/entities/FollowUp" },
+      "description": "Post-visit follow-up action items."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Organization-wide workspace settings such as the daily visit goal."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable append-only audit trail of all admin edits."
+    }
+  }
+}

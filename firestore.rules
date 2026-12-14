@@ -1,0 +1,1049 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'Gaurav.vns90@gmail.com' ||
+        request.auth.token.email == 'gaurav.vns90@gmail.com'
+      );
+    }
+
+    function isValidRole(role) {
+      return role in ['MR', 'ASM', 'ZSM', 'ADMIN', 'rep', 'manager'];
+    }
+
+    function isFieldRole(role) {
+      return role in ['MR', 'ASM', 'ZSM', 'rep'];
+    }
+
+    function isAdminRoleValue(role) {
+      return role in ['ADMIN', 'manager'];
+    }
+
+    function emailToInviteId(email) {
+      return 'inv_' + email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function hasVerifiedEmailForInvite() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3 &&
+        request.auth.token.email.size() <= 120;
+    }
+
+    function hasMatchingInvite() {
+      return hasVerifiedEmailForInvite() &&
+        exists(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))) &&
+        get(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))).data.email == request.auth.token.email.lower();
+    }
+
+    function matchingInvite() {
+      return get(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))).data;
+    }
+
+    function isInviteBlocked() {
+      return hasMatchingInvite() && matchingInvite().status == 'blocked';
+    }
+
+    function isManagerRole() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        isAdminRoleValue(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role) &&
+        (
+          !('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked'
+        );
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || isManagerRole();
+    }
+
+    function isActiveUser() {
+      return isVerified() && (
+        isBootstrapAdmin() ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            ? (
+                !('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+                get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked'
+              )
+            : !isInviteBlocked()
+        )
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalValidId(id) {
+      return id is string && (id == '' || isValidId(id));
+    }
+
+    function isSupervisorUser() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ASM', 'ZSM']
+      );
+    }
+
+    function isSubordinateUid(targetUid) {
+      return isValidId(targetUid) &&
+        targetUid != request.auth.uid &&
+        exists(/databases/$(database)/documents/users/$(targetUid)) &&
+        (
+          (
+            'managerId' in get(/databases/$(database)/documents/users/$(targetUid)).data &&
+            get(/databases/$(database)/documents/users/$(targetUid)).data.managerId == request.auth.uid
+          ) ||
+          (
+            'supervisorIds' in get(/databases/$(database)/documents/users/$(targetUid)).data &&
+            request.auth.uid in get(/databases/$(database)/documents/users/$(targetUid)).data.supervisorIds
+          )
+        );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isOptionalIsoDate(val) {
+      return val is string && (val == '' || isIsoDate(val));
+    }
+
+    function isOptionalIsoMonth(val) {
+      return val is string && (val == '' || (val.size() == 7 && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')));
+    }
+
+    function isTimeHHMM(val) {
+      return val is string && val.size() == 5 && val.matches('^[0-9]{2}:[0-9]{2}$');
+    }
+
+    function isOptionalTimeHHMM(val) {
+      return val is string && (val == '' || isTimeHHMM(val));
+    }
+
+    function isValidRouteIdList(arr) {
+      return arr is list && arr.size() <= 20 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+    }
+
+    function isValidSupervisorIdList(arr) {
+      return arr is list && arr.size() <= 5 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+    }
+
+    function isValidProductIdList(arr) {
+      return arr is list && arr.size() <= 50 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+    }
+
+    function isValidVisitOrderItem(item) {
+      return item is map &&
+        item.keys().hasAll([
+          'productId', 'productCode', 'productName', 'packSize',
+          'quantity', 'unitPrice', 'lineTotal'
+        ]) &&
+        item.keys().hasOnly([
+          'productId', 'productCode', 'productName', 'packSize',
+          'quantity', 'freeQuantity', 'unitPrice', 'gstPercent',
+          'taxableAmount', 'gstAmount', 'lineTotal'
+        ]) &&
+        isValidId(item.productId) &&
+        item.productCode is string && item.productCode.size() >= 1 && item.productCode.size() <= 32 &&
+        item.productName is string && item.productName.size() >= 1 && item.productName.size() <= 120 &&
+        item.packSize is string && item.packSize.size() <= 60 &&
+        item.quantity is int && item.quantity >= 0 && item.quantity <= 100000 &&
+        (!('freeQuantity' in item) || (item.freeQuantity is int && item.freeQuantity >= 0 && item.freeQuantity <= 100000)) &&
+        (item.quantity >= 1 || ('freeQuantity' in item && item.freeQuantity >= 1)) &&
+        item.unitPrice is number && item.unitPrice >= 0 && item.unitPrice <= 10000000 &&
+        (!('gstPercent' in item) || (item.gstPercent is number && item.gstPercent >= 0 && item.gstPercent <= 100)) &&
+        (!('taxableAmount' in item) || (item.taxableAmount is number && item.taxableAmount >= 0 && item.taxableAmount <= 100000000)) &&
+        (!('gstAmount' in item) || (item.gstAmount is number && item.gstAmount >= 0 && item.gstAmount <= 100000000)) &&
+        item.lineTotal is number && item.lineTotal >= 0 && item.lineTotal <= 200000000;
+    }
+
+    function isValidOrderItemList(arr) {
+      return arr is list && arr.size() <= 50 && (arr.size() == 0 || isValidVisitOrderItem(arr[0]));
+    }
+
+    function isValidChangeList(arr) {
+      return arr is list && arr.size() <= 15 && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 200));
+    }
+
+    function isValidOptionalGps(data) {
+      return (
+        (!('latitude' in data) || data.latitude == null) &&
+        (!('longitude' in data) || data.longitude == null)
+      ) || (
+        ('latitude' in data) && ('longitude' in data) &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180
+      );
+    }
+
+    function isValidOptionalLastKnownLocation(data) {
+      return (
+        (!('lastKnownAccuracyMeters' in data) || data.lastKnownAccuracyMeters == null || (data.lastKnownAccuracyMeters is number && data.lastKnownAccuracyMeters >= 0 && data.lastKnownAccuracyMeters <= 50000)) &&
+        (!('lastKnownUpdatedAt' in data) || (data.lastKnownUpdatedAt is string && data.lastKnownUpdatedAt.size() <= 40)) &&
+        (!('lastKnownSource' in data) || data.lastKnownSource in ['manual', 'checkin', 'auto', '']) &&
+        (!('lastKnownContext' in data) || (data.lastKnownContext is string && data.lastKnownContext.size() <= 140)) &&
+        (
+          (
+            (!('lastKnownLat' in data) || data.lastKnownLat == null) &&
+            (!('lastKnownLng' in data) || data.lastKnownLng == null)
+          ) || (
+            ('lastKnownLat' in data) && ('lastKnownLng' in data) &&
+            data.lastKnownLat is number && data.lastKnownLat >= -90 && data.lastKnownLat <= 90 &&
+            data.lastKnownLng is number && data.lastKnownLng >= -180 && data.lastKnownLng <= 180
+          )
+        )
+      );
+    }
+
+    function isValidOptionalDailyRoute(data) {
+      return (
+        (!('dailyRouteDate' in data) || isOptionalIsoDate(data.dailyRouteDate)) &&
+        (!('dailyRouteId' in data) || isOptionalValidId(data.dailyRouteId)) &&
+        (!('dailyRouteName' in data) || (data.dailyRouteName is string && data.dailyRouteName.size() <= 100)) &&
+        (
+          (!('dailyRouteId' in data) || data.dailyRouteId == '') ||
+          (('dailyRouteDate' in data) && isIsoDate(data.dailyRouteDate))
+        )
+      );
+    }
+
+    function isValidOptionalHierarchy(data, selfUid) {
+      return (
+        (!('managerId' in data) || (isOptionalValidId(data.managerId) && (data.managerId == '' || data.managerId != selfUid))) &&
+        (!('managerName' in data) || (data.managerName is string && data.managerName.size() <= 100)) &&
+        (!('supervisorIds' in data) || isValidSupervisorIdList(data.supervisorIds))
+      );
+    }
+
+    // --- Entity Validation Blueprints (Synchronized with firebase-blueprint.json) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'email', 'hqId', 'hqName',
+        'assignedRouteIds', 'role', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'displayName', 'email', 'hqId', 'hqName',
+        'assignedRouteIds', 'role', 'status',
+        'managerId', 'managerName', 'supervisorIds',
+        'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
+        'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
+        'dailyRouteDate', 'dailyRouteId', 'dailyRouteName',
+        'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == userId &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+      isOptionalValidId(data.hqId) &&
+      data.hqName is string && data.hqName.size() <= 100 &&
+      isValidRouteIdList(data.assignedRouteIds) &&
+      isValidRole(data.role) &&
+      (!('status' in data) || data.status in ['active', 'blocked']) &&
+      isValidOptionalHierarchy(data, userId) &&
+      isValidOptionalLastKnownLocation(data) &&
+      isValidOptionalDailyRoute(data) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidUserInvite(data, inviteId) {
+      return data.keys().hasAll([
+        'email', 'displayName', 'hqId', 'hqName', 'role', 'status',
+        'invitedBy', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'email', 'displayName', 'hqId', 'hqName', 'role', 'status',
+        'managerId', 'managerName', 'supervisorIds',
+        'invitedBy', 'createdAt', 'updatedAt'
+      ]) &&
+      data.email is string &&
+      data.email.size() >= 3 &&
+      data.email.size() <= 120 &&
+      data.email == data.email.lower() &&
+      inviteId == emailToInviteId(data.email) &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+      isOptionalValidId(data.hqId) &&
+      data.hqName is string && data.hqName.size() <= 100 &&
+      isValidRole(data.role) &&
+      data.status in ['active', 'blocked'] &&
+      isValidOptionalHierarchy(data, '') &&
+      isValidId(data.invitedBy) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidHQ(data) {
+      return data.keys().hasAll([
+        'code', 'name', 'city', 'state', 'address', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code', 'name', 'city', 'state', 'address', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.city is string && data.city.size() >= 1 && data.city.size() <= 80 &&
+      data.state is string && data.state.size() <= 60 &&
+      data.address is string && data.address.size() <= 200 &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || isAdmin()) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRoute(data) {
+      return data.keys().hasAll([
+        'code', 'name', 'hqId', 'hqName', 'assignedUserId', 'assignedUserName',
+        'visitDay', 'status', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code', 'name', 'hqId', 'hqName', 'assignedUserId', 'assignedUserName',
+        'visitDay', 'status', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      isValidId(data.hqId) &&
+      data.hqName is string && data.hqName.size() >= 1 && data.hqName.size() <= 100 &&
+      isValidId(data.assignedUserId) &&
+      (data.assignedUserId == request.auth.uid || isAdmin()) &&
+      data.assignedUserName is string && data.assignedUserName.size() >= 1 && data.assignedUserName.size() <= 100 &&
+      data.visitDay is string && data.visitDay.size() >= 1 && data.visitDay.size() <= 20 &&
+      data.status in ['Active', 'Paused'] &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || isAdmin()) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidDealer(data) {
+      return data.keys().hasAll([
+        'code', 'name', 'contactName', 'phone', 'email', 'city', 'address',
+        'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+        'visitCadenceDays', 'notes', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code', 'name', 'contactName', 'phone', 'email', 'city', 'address',
+        'latitude', 'longitude',
+        'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+        'visitCadenceDays', 'productIds', 'notes', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+      data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 100 &&
+      data.phone is string && data.phone.size() <= 40 &&
+      data.email is string && data.email.size() <= 160 &&
+      data.city is string && data.city.size() >= 1 && data.city.size() <= 80 &&
+      data.address is string && data.address.size() <= 200 &&
+      isValidOptionalGps(data) &&
+      isOptionalValidId(data.routeId) &&
+      data.routeName is string && data.routeName.size() <= 100 &&
+      isOptionalValidId(data.hqId) &&
+      data.hqName is string && data.hqName.size() <= 100 &&
+      data.tier in ['Platinum', 'Gold', 'Standard'] &&
+      data.creditStatus in ['Good', 'Review'] &&
+      data.visitCadenceDays is number && data.visitCadenceDays >= 1 && data.visitCadenceDays <= 180 &&
+      (!('productIds' in data) || isValidProductIdList(data.productIds)) &&
+      data.notes is string && data.notes.size() <= 1000 &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || (isSupervisorUser() && isSubordinateUid(data.ownerId)) || isAdmin()) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+        'code', 'name', 'category', 'packSize', 'mrp', 'status', 'notes',
+        'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code', 'name', 'category', 'packSize', 'mrp',
+        'tradePrice', 'gstPercent', 'tradePriceWithTax',
+        'status', 'notes', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.code is string && data.code.size() >= 2 && data.code.size() <= 32 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+      data.category in [
+        'Aasav - Aarisht', 'Churan', 'Vati', 'Awaleh', 'Oil', 'Kwatha',
+        'Tablet', 'Capsule', 'Syrup', 'Injection',
+        'Ointment', 'Drops', 'Powder', 'Other'
+      ] &&
+      data.packSize is string && data.packSize.size() <= 60 &&
+      data.mrp is number && data.mrp >= 0 && data.mrp <= 10000000 &&
+      (!('tradePrice' in data) || (data.tradePrice is number && data.tradePrice >= 0 && data.tradePrice <= 10000000)) &&
+      (!('gstPercent' in data) || (data.gstPercent is number && data.gstPercent >= 0 && data.gstPercent <= 100)) &&
+      (!('tradePriceWithTax' in data) || (data.tradePriceWithTax is number && data.tradePriceWithTax >= 0 && data.tradePriceWithTax <= 20000000)) &&
+      data.status in ['Active', 'Discontinued'] &&
+      data.notes is string && data.notes.size() <= 500 &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || isAdmin()) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidVisit(data) {
+      return data.keys().hasAll([
+        'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
+        'status', 'checkInTime', 'checkOutTime', 'orderValue', 'notes',
+        'outcome', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
+        'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
+        'discountType', 'discountPercent', 'discountAmount',
+        'notes', 'outcome', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.dealerId) &&
+      isOptionalValidId(data.routeId) &&
+      isOptionalValidId(data.hqId) &&
+      isIsoDate(data.date) &&
+      isTimeHHMM(data.scheduledTime) &&
+      data.purpose in [
+        'Quarterly Review', 'Order Collection', 'Telephonic Order', 'Stock Audit',
+        'New Lineup Pitch', 'Display Inspection', 'Payment Follow-up'
+      ] &&
+      data.status in ['Scheduled', 'In Progress', 'Completed', 'Cancelled'] &&
+      isOptionalTimeHHMM(data.checkInTime) &&
+      isOptionalTimeHHMM(data.checkOutTime) &&
+      data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 100000000 &&
+      (!('orderItems' in data) || isValidOrderItemList(data.orderItems)) &&
+      (!('discountType' in data) || data.discountType in ['percent', 'amount']) &&
+      (!('discountPercent' in data) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
+      (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
+      data.notes is string && data.notes.size() <= 2000 &&
+      data.outcome is string && data.outcome.size() <= 500 &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || isAdmin() || isSubordinateUid(data.ownerId)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidFollowUp(data) {
+      return data.keys().hasAll([
+        'dealerId', 'visitId', 'title', 'dueDate', 'priority',
+        'completed', 'completedDate', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'dealerId', 'visitId', 'title', 'dueDate', 'priority',
+        'completed', 'completedDate', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.dealerId) &&
+      isOptionalValidId(data.visitId) &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+      isIsoDate(data.dueDate) &&
+      data.priority in ['High', 'Normal'] &&
+      data.completed is bool &&
+      isOptionalIsoDate(data.completedDate) &&
+      isValidId(data.ownerId) &&
+      (data.ownerId == request.auth.uid || isAdmin() || isSubordinateUid(data.ownerId)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSettings(data) {
+      return data.keys().hasAll([
+        'dailyVisitGoal', 'updatedBy', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'dailyVisitGoal', 'eodAutoSyncEnabled', 'eodAutoSyncTime',
+        'eodAutoSyncTarget', 'eodLastSyncedDate', 'eodLastSyncedAt',
+        'eodLastSyncSummary',
+        'monthlyArchiveEnabled', 'monthlyArchiveLastMonth',
+        'monthlyArchiveLastAt', 'monthlyArchiveLastSummary',
+        'updatedBy', 'createdAt', 'updatedAt'
+      ]) &&
+      data.dailyVisitGoal is int &&
+      data.dailyVisitGoal >= 1 &&
+      data.dailyVisitGoal <= 50 &&
+      (!('eodAutoSyncEnabled' in data) || data.eodAutoSyncEnabled is bool) &&
+      (!('eodAutoSyncTime' in data) || isTimeHHMM(data.eodAutoSyncTime)) &&
+      (!('eodAutoSyncTarget' in data) || data.eodAutoSyncTarget in ['excel', 'sheets', 'both']) &&
+      (!('eodLastSyncedDate' in data) || isOptionalIsoDate(data.eodLastSyncedDate)) &&
+      (!('eodLastSyncedAt' in data) || (data.eodLastSyncedAt is string && data.eodLastSyncedAt.size() <= 60)) &&
+      (!('eodLastSyncSummary' in data) || (data.eodLastSyncSummary is string && data.eodLastSyncSummary.size() <= 200)) &&
+      (!('monthlyArchiveEnabled' in data) || data.monthlyArchiveEnabled is bool) &&
+      (!('monthlyArchiveLastMonth' in data) || isOptionalIsoMonth(data.monthlyArchiveLastMonth)) &&
+      (!('monthlyArchiveLastAt' in data) || (data.monthlyArchiveLastAt is string && data.monthlyArchiveLastAt.size() <= 60)) &&
+      (!('monthlyArchiveLastSummary' in data) || (data.monthlyArchiveLastSummary is string && data.monthlyArchiveLastSummary.size() <= 200)) &&
+      isValidId(data.updatedBy) &&
+      data.updatedBy == request.auth.uid &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.keys().hasAll([
+        'entityType', 'entityId', 'entityName', 'action', 'summary',
+        'changes', 'actorUid', 'actorName', 'actorEmail', 'occurredAtIso', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'entityType', 'entityId', 'entityName', 'action', 'summary',
+        'changes', 'actorUid', 'actorName', 'actorEmail', 'occurredAtIso', 'createdAt'
+      ]) &&
+      data.entityType in ['user', 'invite', 'hq', 'route', 'dealer', 'visit', 'product', 'settings'] &&
+      isValidId(data.entityId) &&
+      data.entityName is string && data.entityName.size() >= 1 && data.entityName.size() <= 120 &&
+      data.action in ['create', 'update', 'delete', 'block', 'unblock'] &&
+      data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300 &&
+      isValidChangeList(data.changes) &&
+      isValidId(data.actorUid) &&
+      data.actorUid == request.auth.uid &&
+      data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100 &&
+      data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160 &&
+      data.occurredAtIso is string && data.occurredAtIso.size() >= 10 && data.occurredAtIso.size() <= 40 &&
+      data.createdAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} (PII Isolated, Self + Subordinate Read for Supervisors) ---
+    match /users/{userId} {
+      // Blocked users can still read their own profile doc so the UI renders the Access Blocked screen cleanly.
+      allow get: if isVerified() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        isAdmin() ||
+        ('managerId' in existing() && existing().managerId == request.auth.uid) ||
+        ('supervisorIds' in existing() && request.auth.uid in existing().supervisorIds)
+      );
+      allow list: if isActiveUser() && (
+        resource.data.uid == request.auth.uid ||
+        isAdmin() ||
+        ('managerId' in resource.data && resource.data.managerId == request.auth.uid) ||
+        ('supervisorIds' in resource.data && request.auth.uid in resource.data.supervisorIds)
+      );
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            request.auth.uid == userId &&
+            (
+              hasMatchingInvite()
+                ? (
+                    incoming().role == matchingInvite().role &&
+                    ('status' in incoming()) &&
+                    incoming().status == matchingInvite().status &&
+                    (
+                      (!('managerId' in incoming()) || incoming().managerId == '')
+                        ? (!('managerId' in matchingInvite()) || matchingInvite().managerId == '')
+                        : ('managerId' in matchingInvite() && incoming().managerId == matchingInvite().managerId)
+                    ) &&
+                    (
+                      (!('supervisorIds' in incoming()) || incoming().supervisorIds.size() == 0)
+                        ? (!('supervisorIds' in matchingInvite()) || matchingInvite().supervisorIds.size() == 0)
+                        : ('supervisorIds' in matchingInvite() && incoming().supervisorIds == matchingInvite().supervisorIds)
+                    )
+                  )
+                : (
+                    incoming().role in ['MR', 'rep'] &&
+                    (!('status' in incoming()) || incoming().status == 'active') &&
+                    (!('managerId' in incoming()) || incoming().managerId == '') &&
+                    (!('supervisorIds' in incoming()) || incoming().supervisorIds.size() == 0)
+                  )
+            )
+          )
+        );
+
+      allow update: if isActiveUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        (incoming().hqId == '' || isFieldRole(incoming().role) || incoming().hqId == existing().hqId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            (
+              // Action 1: Update Display Name
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'updatedAt'
+              ]) ||
+              // Action 2: Update or Clear Last Known GPS Location
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
+                'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
+                'updatedAt'
+              ]) ||
+              // Action 3: Set or Clear Daily Route Visit
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'
+                ]) &&
+                (
+                  !('dailyRouteId' in incoming()) ||
+                  incoming().dailyRouteId == '' ||
+                  (
+                    exists(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)) &&
+                    (
+                      get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId == request.auth.uid ||
+                      get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId == request.auth.uid ||
+                      (
+                        isSupervisorUser() &&
+                        (
+                          isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId) ||
+                          isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId)
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // --- Collection: /userInvites/{inviteId} (Admin Pre-Registration & Pre-Blocking) ---
+    match /userInvites/{inviteId} {
+      allow get: if isVerified() && isValidId(inviteId) && (
+        isAdmin() ||
+        (
+          hasVerifiedEmailForInvite() &&
+          inviteId == emailToInviteId(request.auth.token.email) &&
+          (resource == null || existing().email == request.auth.token.email.lower())
+        )
+      );
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(inviteId) &&
+        isValidUserInvite(incoming(), inviteId) &&
+        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
+        incoming().invitedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(inviteId) &&
+        isValidUserInvite(incoming(), inviteId) &&
+        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
+        incoming().email == existing().email &&
+        incoming().invitedBy == existing().invitedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'hqId', 'hqName', 'role', 'status',
+          'managerId', 'managerName', 'supervisorIds', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(inviteId);
+    }
+
+    // --- Collection: /hqs/{hqId} ---
+    match /hqs/{hqId} {
+      allow get: if isActiveUser() && isValidId(hqId) && (
+        existing().ownerId == request.auth.uid ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hqId == hqId
+        ) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isAdmin() &&
+        isValidId(hqId) &&
+        isValidHQ(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(hqId) &&
+        isValidHQ(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(hqId);
+    }
+
+    // --- Collection: /routes/{routeId} ---
+    match /routes/{routeId} {
+      allow get: if isActiveUser() && isValidId(routeId) && (
+        existing().ownerId == request.auth.uid ||
+        existing().assignedUserId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isSubordinateUid(existing().assignedUserId) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        resource.data.assignedUserId == request.auth.uid ||
+        isSubordinateUid(resource.data.ownerId) ||
+        isSubordinateUid(resource.data.assignedUserId) ||
+        isAdmin()
+      );
+
+      allow create: if isAdmin() &&
+        isValidId(routeId) &&
+        isValidRoute(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId)) &&
+        existsAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)) &&
+        isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role);
+
+      allow update: if isAdmin() &&
+        isValidId(routeId) &&
+        isValidRoute(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/hqs/$(incoming().hqId)) &&
+        existsAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)) &&
+        isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role);
+
+      allow delete: if isAdmin() && isValidId(routeId);
+    }
+
+    // --- Collection: /dealers/{dealerId} ---
+    match /dealers/{dealerId} {
+      allow get: if isActiveUser() && isValidId(dealerId) && (
+        existing().ownerId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        isSubordinateUid(resource.data.ownerId) ||
+        isAdmin()
+      );
+
+      allow create: if isActiveUser() &&
+        isValidId(dealerId) &&
+        isValidDealer(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().routeId == ''
+            ? (
+                incoming().hqId == '' ||
+                existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId))
+              )
+            : (
+                existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId)) &&
+                existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId)) &&
+                (
+                  getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId == request.auth.uid ||
+                  getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid ||
+                  (
+                    isSupervisorUser() &&
+                    (
+                      isSubordinateUid(getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId) ||
+                      isSubordinateUid(getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)
+                    )
+                  ) ||
+                  isAdmin()
+                )
+              )
+        );
+
+      allow update: if isActiveUser() &&
+        isValidId(dealerId) &&
+        isValidDealer(incoming()) &&
+        (
+          incoming().ownerId == existing().ownerId ||
+          isAdmin() ||
+          (
+            isSupervisorUser() &&
+            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+            (incoming().ownerId == request.auth.uid || isSubordinateUid(incoming().ownerId))
+          )
+        ) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().routeId == '' ||
+          (
+            exists(/databases/$(database)/documents/routes/$(incoming().routeId)) &&
+            (
+              isAdmin() ||
+              get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId == request.auth.uid ||
+              get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid ||
+              (
+                isSupervisorUser() &&
+                (
+                  isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId) ||
+                  isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)
+                )
+              )
+            )
+          )
+        ) &&
+        (incoming().hqId == '' || exists(/databases/$(database)/documents/hqs/$(incoming().hqId))) &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'contactName', 'phone', 'email', 'city', 'address',
+              'latitude', 'longitude',
+              'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+              'visitCadenceDays', 'productIds', 'notes', 'updatedAt'
+            ])
+          ) ||
+          (
+            isSupervisorUser() &&
+            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'contactName', 'phone', 'email', 'city', 'address',
+              'latitude', 'longitude',
+              'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+              'visitCadenceDays', 'productIds', 'notes', 'ownerId', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isActiveUser() && isValidId(dealerId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // --- Collection: /products/{productId} (Shared Company Product Catalog, Admin-Managed) ---
+    match /products/{productId} {
+      allow get: if isActiveUser() && isValidId(productId);
+      allow list: if isActiveUser() && (
+        resource.data.status in ['Active', 'Discontinued'] || isAdmin()
+      );
+
+      allow create: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(productId) &&
+        isValidProduct(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'code', 'name', 'category', 'packSize', 'mrp',
+          'tradePrice', 'gstPercent', 'tradePriceWithTax',
+          'status', 'notes', 'ownerId', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // --- Collection: /visits/{visitId} (Self + Subordinate Read & Scheduling for Supervisors) ---
+    match /visits/{visitId} {
+      allow get: if isActiveUser() && isValidId(visitId) && (
+        existing().ownerId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        isSubordinateUid(resource.data.ownerId) ||
+        isAdmin()
+      );
+
+      allow create: if isActiveUser() &&
+        isValidId(visitId) &&
+        isValidVisit(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
+        (incoming().routeId == '' || existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))) &&
+        (incoming().hqId == '' || existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId))) &&
+        (
+          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId ||
+          isAdmin()
+        );
+
+      allow update: if isActiveUser() &&
+        isValidId(visitId) &&
+        isValidVisit(incoming()) &&
+        (incoming().ownerId == existing().ownerId || isAdmin()) &&
+        incoming().dealerId == existing().dealerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+            existing().status in ['Scheduled', 'In Progress'] &&
+            (
+              // Action 1: Check-In
+              (
+                existing().status == 'Scheduled' &&
+                incoming().status == 'In Progress' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkInTime', 'updatedAt'])
+              ) ||
+              // Action 2: Complete Visit
+              (
+                incoming().status == 'Completed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
+                  'discountType', 'discountPercent', 'discountAmount',
+                  'outcome', 'notes', 'updatedAt'
+                ])
+              ) ||
+              // Action 3: Cancel Scheduled Visit
+              (
+                existing().status == 'Scheduled' &&
+                incoming().status == 'Cancelled' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              ) ||
+              // Action 4: Update Notes on active visit
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+              ) ||
+              // Action 5: Update Product Order on active visit
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'orderValue', 'orderItems',
+                  'discountType', 'discountPercent', 'discountAmount',
+                  'updatedAt'
+                ])
+              )
+            )
+          ) ||
+          // Action 6: ZSM / ASM Supervisor Add or Edit Order on Subordinate's Completed Visit
+          (
+            isSupervisorUser() &&
+            isSubordinateUid(existing().ownerId) &&
+            existing().status == 'Completed' &&
+            incoming().status == 'Completed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'orderValue', 'orderItems',
+              'discountType', 'discountPercent', 'discountAmount',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isActiveUser() && isValidId(visitId) && (
+        existing().ownerId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isAdmin()
+      );
+    }
+
+    // --- Collection: /followUps/{followUpId} ---
+    match /followUps/{followUpId} {
+      allow get: if isActiveUser() && isValidId(followUpId) && (
+        existing().ownerId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (
+        resource.data.ownerId == request.auth.uid ||
+        isSubordinateUid(resource.data.ownerId) ||
+        isAdmin()
+      );
+
+      allow create: if isActiveUser() &&
+        isValidId(followUpId) &&
+        isValidFollowUp(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
+        (
+          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId ||
+          isAdmin()
+        );
+
+      allow update: if isActiveUser() &&
+        isValidId(followUpId) &&
+        isValidFollowUp(incoming()) &&
+        (incoming().ownerId == existing().ownerId || isAdmin()) &&
+        incoming().dealerId == existing().dealerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'completed', 'completedDate', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isActiveUser() && isValidId(followUpId) && (
+        existing().ownerId == request.auth.uid ||
+        isSubordinateUid(existing().ownerId) ||
+        isAdmin()
+      );
+    }
+
+    // --- Collection: /settings/{settingId} (Non-PII Workspace Settings) ---
+    match /settings/{settingId} {
+      allow get: if isActiveUser() && isValidId(settingId) && settingId == 'workspace';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'workspace' &&
+        isValidWorkspaceSettings(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'workspace' &&
+        isValidWorkspaceSettings(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'dailyVisitGoal', 'eodAutoSyncEnabled', 'eodAutoSyncTime',
+          'eodAutoSyncTarget', 'eodLastSyncedDate', 'eodLastSyncedAt',
+          'eodLastSyncSummary',
+          'monthlyArchiveEnabled', 'monthlyArchiveLastMonth',
+          'monthlyArchiveLastAt', 'monthlyArchiveLastSummary',
+          'updatedBy', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // --- Collection: /adminAuditLogs/{logId} (Immutable Append-Only Admin Edit Trail) ---
+    match /adminAuditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(logId) &&
+        isValidAdminAuditLog(incoming()) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

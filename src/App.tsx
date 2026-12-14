@@ -1,0 +1,5941 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  User,
+  onAuthStateChanged,
+  signOut,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { LogOut, Menu, PhoneCall, Plus, Route as RouteIcon } from 'lucide-react';
+import {
+  OperationType,
+  auth,
+  clearWorkspaceAccessToken,
+  db,
+  getWorkspaceAccessToken,
+  handleFirestoreError,
+  signInWithGoogle,
+  signInWithGoogleWorkspace,
+} from './firebase';
+import { COMPANY_PROFILE } from './data/companyProfile';
+import {
+  AdminAuditAction,
+  AdminAuditEntityType,
+  AdminAuditLog,
+  Dealer,
+  DealerFormInput,
+  EodAutoSyncConfig,
+  EodSyncTarget,
+  FollowUp,
+  FollowUpFormInput,
+  HQ,
+  HQFormInput,
+  LocationCaptureSource,
+  MonthlyArchiveConfig,
+  NavSection,
+  Product,
+  ProductCategory,
+  ProductFormInput,
+  Route,
+  RouteFormInput,
+  UserEditFormInput,
+  UserInvite,
+  UserInviteFormInput,
+  UserProfile,
+  UserRole,
+  UserStatus,
+  Visit,
+  VisitFormInput,
+  VisitOrderItem,
+} from './types';
+import {
+  AUDIT_LIMITS,
+  DAILY_VISIT_GOAL_LIMITS,
+  DEFAULT_DAILY_VISIT_GOAL,
+  DealerFilters,
+  FIELD_LIMITS,
+  LOCATION_LIMITS,
+  PRODUCT_CATEGORIES,
+  PRODUCT_LIMITS,
+  VisitFilters,
+  buildFieldChangeEntries,
+  buildProductDealerMap,
+  calculateTradePriceWithTax,
+  emailToInviteId,
+  enrichDealers,
+  filterDealers,
+  filterPendingInvites,
+  filterRecordsByOwner,
+  filterVisits,
+  formatCurrencyExact,
+  formatVisitsCsv,
+  generateNextDealerCode,
+  getActiveDailyRoute,
+  getCurrentTimeHHMM,
+  getLocalTodayIso,
+  hasLegacySampleData,
+  hasValidGpsCoords,
+  isSalesperson,
+  isUserBlocked,
+  mergeDealerProductIds,
+  normalizeEmail,
+  parseGpsCoordinatePair,
+  sanitizeLocationAccuracy,
+  sanitizeProductIds,
+  sanitizeProductPricing,
+  sanitizeText,
+  sanitizeVisitOrderItems,
+  shouldPromptDailyRouteSelection,
+} from './utils/visitLogic';
+import {
+  canEditVisitOrder,
+  canScheduleVisitFor,
+  canSelectRoute,
+  computeCascadeSupervisorUpdates,
+  computeSupervisorIds,
+  formatRoleBadge,
+  formatRoleLabel,
+  getAccessibleUsers,
+  getEligibleManagers,
+  getSelectableRoutesForUser,
+  isAdminRole,
+  isFieldRole,
+  isValidUserRole,
+  normalizeUserRole,
+} from './utils/roleHierarchy';
+import { LoginScreen } from './components/LoginScreen';
+import { BlockedAccountScreen } from './components/BlockedAccountScreen';
+import { Sidebar } from './components/Sidebar';
+import { OverviewView } from './components/OverviewView';
+import { VisitsView } from './components/VisitsView';
+import { DealersView } from './components/DealersView';
+import { FollowUpsView } from './components/FollowUpsView';
+import { AdminConsoleView, AdminTab } from './components/AdminConsoleView';
+import { VisitModal, VisitModalMode } from './components/VisitModal';
+import { CompleteVisitModal } from './components/CompleteVisitModal';
+import { DealerModal } from './components/DealerModal';
+import { ProductModal } from './components/ProductModal';
+import { MapProductDealersModal } from './components/MapProductDealersModal';
+import { DailyRouteModal } from './components/DailyRouteModal';
+import { VisitDetailDrawer } from './components/VisitDetailDrawer';
+import { DealerDetailDrawer } from './components/DealerDetailDrawer';
+import { FieldMapView } from './components/FieldMapView';
+import { MonthlySummaryModal } from './components/MonthlySummaryView';
+import { OrderConfirmationModal } from './components/OrderConfirmationModal';
+import { PriceListView } from './components/PriceListView';
+import { ReportsView } from './components/ReportsView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  OrderConfirmationData,
+  calculateOrderSummary,
+} from './utils/orderBilling';
+import {
+  SpreadsheetInfo,
+  appendArchiveTabsToSpreadsheet,
+  pushTabsToSpreadsheet,
+} from './services/googleSheetsService';
+import {
+  SheetImportPreview,
+  serializeWorkspaceToSheetTabs,
+} from './utils/sheetsSync';
+import {
+  DEFAULT_EOD_AUTO_SYNC_CONFIG,
+  downloadWorkspaceExcelWorkbook,
+  evaluateEodSyncState,
+  formatEodTargetLabel,
+  formatEodTimestamp,
+  formatLocalIsoDateFromDate,
+  sanitizeEodAutoSyncConfig,
+} from './utils/excelAutoSync';
+import {
+  DEFAULT_MONTHLY_ARCHIVE_CONFIG,
+  analyzeMonthlyArchiveCandidates,
+  buildMonthlyArchiveSheetTabs,
+  downloadMonthlyArchiveExcelWorkbook,
+  formatMonthLabel,
+  sanitizeMonthlyArchiveConfig,
+} from './utils/monthlyArchive';
+import { GMP_QUOTA_EVENT } from './utils/mapsHelpers';
+
+const ADMIN_EMAIL = 'gaurav.vns90@gmail.com';
+
+const SECTION_LABELS: Record<NavSection, string> = {
+  overview: 'Dashboard',
+  visits: 'Visits',
+  dealers: 'Dealers',
+  map: 'Field Map',
+  followups: 'Follow-ups',
+  pricelist: 'Price List',
+  reports: 'Reports',
+  admin: 'Admin Console',
+};
+
+function makeDocId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function parseLocationSource(val: unknown): LocationCaptureSource {
+  if (val === 'manual' || val === 'checkin' || val === 'auto') {
+    return val;
+  }
+  return '';
+}
+
+function mapUserProfileDoc(
+  uidFallback: string,
+  data: Record<string, unknown>
+): UserProfile {
+  const rawLat = typeof data.lastKnownLat === 'number' ? data.lastKnownLat : null;
+  const rawLng = typeof data.lastKnownLng === 'number' ? data.lastKnownLng : null;
+  const validGps = hasValidGpsCoords(rawLat, rawLng);
+  return {
+    uid: String(data.uid ?? uidFallback),
+    displayName: String(data.displayName ?? ''),
+    email: String(data.email ?? ''),
+    hqId: String(data.hqId ?? ''),
+    hqName: String(data.hqName ?? ''),
+    assignedRouteIds: Array.isArray(data.assignedRouteIds)
+      ? data.assignedRouteIds.map(String)
+      : [],
+    role: isValidUserRole(data.role) ? (data.role as UserRole) : 'MR',
+    status: data.status === 'blocked' ? 'blocked' : 'active',
+    managerId: String(data.managerId ?? ''),
+    managerName: String(data.managerName ?? ''),
+    supervisorIds: Array.isArray(data.supervisorIds)
+      ? data.supervisorIds.map(String).slice(0, 5)
+      : [],
+    lastKnownLat: validGps ? rawLat : null,
+    lastKnownLng: validGps ? rawLng : null,
+    lastKnownAccuracyMeters:
+      validGps && typeof data.lastKnownAccuracyMeters === 'number'
+        ? data.lastKnownAccuracyMeters
+        : null,
+    lastKnownUpdatedAt: validGps ? String(data.lastKnownUpdatedAt ?? '') : '',
+    lastKnownSource: validGps ? parseLocationSource(data.lastKnownSource) : '',
+    lastKnownContext: validGps ? String(data.lastKnownContext ?? '') : '',
+    dailyRouteDate: String(data.dailyRouteDate ?? ''),
+    dailyRouteId: String(data.dailyRouteId ?? ''),
+    dailyRouteName: String(data.dailyRouteName ?? ''),
+  };
+}
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [bootstrapReady, setBootstrapReady] = useState(false);
+  const [fatalError, setFatalError] = useState<Error | null>(null);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [subordinateUsers, setSubordinateUsers] = useState<UserProfile[]>([]);
+  const [userInvites, setUserInvites] = useState<UserInvite[]>([]);
+  const [hqs, setHqs] = useState<HQ[]>([]);
+  const [assignedSharedHq, setAssignedSharedHq] = useState<HQ | null>(null);
+  const [routes, setRoutes] = useState<Route[]>([]);
+  const [dealers, setDealers] = useState<Dealer[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [visits, setVisits] = useState<Visit[]>([]);
+  const [followUps, setFollowUps] = useState<FollowUp[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
+
+  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('home');
+  const [adminNavKey, setAdminNavKey] = useState(0);
+  const [adminScopeUserId, setAdminScopeUserId] = useState<string>('all');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const [visitFilters, setVisitFilters] = useState<VisitFilters>({
+    search: '',
+    status: 'All',
+    routeId: 'All',
+  });
+
+  const [dealerFilters, setDealerFilters] = useState<DealerFilters>({
+    search: '',
+    hqId: 'All',
+    routeId: 'All',
+    productId: 'All',
+    sortBy: 'name',
+  });
+
+  const [visitModalOpen, setVisitModalOpen] = useState(false);
+  const [visitModalMode, setVisitModalMode] = useState<VisitModalMode>('visit');
+  const [visitModalDealerId, setVisitModalDealerId] = useState<string | undefined>(
+    undefined
+  );
+  const [dealerModalOpen, setDealerModalOpen] = useState(false);
+  const [editingDealer, setEditingDealer] = useState<Dealer | null>(null);
+  const [productModalOpen, setProductModalOpen] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [mappingProductId, setMappingProductId] = useState<string | null>(null);
+  const [savingProductMapping, setSavingProductMapping] = useState(false);
+  const [completingVisitId, setCompletingVisitId] = useState<string | null>(null);
+  const [selectedVisitId, setSelectedVisitId] = useState<string | null>(null);
+  const [selectedVisitAutoEditOrder, setSelectedVisitAutoEditOrder] = useState(false);
+  const [selectedDealerId, setSelectedDealerId] = useState<string | null>(null);
+  const [monthlySummaryModalOpen, setMonthlySummaryModalOpen] = useState(false);
+  const [confirmedOrder, setConfirmedOrder] =
+    useState<OrderConfirmationData | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [hasSheetsToken, setHasSheetsToken] = useState(false);
+  const [linkedSheet, setLinkedSheet] = useState<SpreadsheetInfo | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [mapFocusStopId, setMapFocusStopId] = useState<string | null>(null);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [dailyVisitGoal, setDailyVisitGoal] = useState<number>(DEFAULT_DAILY_VISIT_GOAL);
+  const [hasSettingsDoc, setHasSettingsDoc] = useState(false);
+  const [eodSyncConfig, setEodSyncConfig] = useState<EodAutoSyncConfig>(
+    DEFAULT_EOD_AUTO_SYNC_CONFIG
+  );
+  const [eodSyncRunning, setEodSyncRunning] = useState(false);
+  const [monthlyArchiveConfig, setMonthlyArchiveConfig] =
+    useState<MonthlyArchiveConfig>(DEFAULT_MONTHLY_ARCHIVE_CONFIG);
+  const [monthlyArchiving, setMonthlyArchiving] = useState(false);
+  const [eodClockTick, setEodClockTick] = useState(() => Date.now());
+  const eodSyncInFlightRef = useRef(false);
+  const eodExcelDownloadedDateRef = useRef<string | null>(null);
+  const eodSheetsPromptedDateRef = useRef<string | null>(null);
+  const [confirmBannerReset, setConfirmBannerReset] = useState(false);
+  const [resettingWorkspace, setResettingWorkspace] = useState(false);
+  const [sharingLocation, setSharingLocation] = useState(false);
+  const [routesLoaded, setRoutesLoaded] = useState(false);
+  const [dailyRouteModalOpen, setDailyRouteModalOpen] = useState(false);
+  const [dailyRouteDismissedDate, setDailyRouteDismissedDate] = useState<string | null>(
+    null
+  );
+  const [savingDailyRoute, setSavingDailyRoute] = useState(false);
+  const todayIso = useMemo(() => getLocalTodayIso(), []);
+
+  if (fatalError) {
+    throw fatalError;
+  }
+
+  const isPrimaryAdmin = Boolean(
+    authUser?.emailVerified &&
+      authUser.email?.toLowerCase() === ADMIN_EMAIL
+  );
+  const isBlocked = !isPrimaryAdmin && isUserBlocked(profile);
+  const isAdmin =
+    isPrimaryAdmin ||
+    Boolean(authUser?.emailVerified && isAdminRole(profile) && !isBlocked);
+
+  // 1. Auth listener (clears in-memory OAuth access token on sign-out)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        clearWorkspaceAccessToken();
+        setHasSheetsToken(false);
+        setLinkedSheet(null);
+        setLastSyncedAt(null);
+        setBootstrapReady(false);
+        setProfile(null);
+        setAllUsers([]);
+        setSubordinateUsers([]);
+        setUserInvites([]);
+        setHqs([]);
+        setAssignedSharedHq(null);
+        setRoutes([]);
+        setRoutesLoaded(false);
+        setDailyRouteModalOpen(false);
+        setDailyRouteDismissedDate(null);
+        setConfirmedOrder(null);
+        setDealers([]);
+        setProducts([]);
+        setProductModalOpen(false);
+        setEditingProduct(null);
+        setMappingProductId(null);
+        setVisits([]);
+        setFollowUps([]);
+        setAuditLogs([]);
+        setAdminScopeUserId('all');
+        setDailyVisitGoal(DEFAULT_DAILY_VISIT_GOAL);
+        setHasSettingsDoc(false);
+        setEodSyncConfig(DEFAULT_EOD_AUTO_SYNC_CONFIG);
+        setEodSyncRunning(false);
+        setMonthlyArchiveConfig(DEFAULT_MONTHLY_ARCHIVE_CONFIG);
+        setMonthlyArchiving(false);
+        eodSyncInFlightRef.current = false;
+        eodExcelDownloadedDateRef.current = null;
+        eodSheetsPromptedDateRef.current = null;
+      } else {
+        setHasSheetsToken(Boolean(getWorkspaceAccessToken()));
+        try {
+          const saved = window.localStorage.getItem(`fieldline_linked_sheet_${user.uid}`);
+          if (saved) {
+            const parsed = JSON.parse(saved) as {
+              info?: SpreadsheetInfo;
+              lastSyncedAt?: string | null;
+            };
+            if (parsed.info?.spreadsheetId) {
+              setLinkedSheet(parsed.info);
+              setLastSyncedAt(parsed.lastSyncedAt ?? null);
+            }
+          }
+        } catch {
+          // Ignore malformed saved sheet reference
+        }
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // 2. First-login bootstrap: map user to HQ, Routes, and starter records in Firestore
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    let cancelled = false;
+
+    const ensureUserProfile = async () => {
+      const userPath = `users/${authUser.uid}`;
+      try {
+        const userRef = doc(db, 'users', authUser.uid);
+        const snap = await getDoc(userRef);
+        if (!snap.exists()) {
+          const rawEmail = authUser.email || 'user@fieldline.app';
+          const normalizedAuthEmail = normalizeEmail(rawEmail);
+          let matchedInvite: {
+            displayName: string;
+            hqId: string;
+            hqName: string;
+            role: UserRole;
+            status: UserStatus;
+            managerId: string;
+            managerName: string;
+            supervisorIds: string[];
+          } | null = null;
+
+          if (
+            authUser.emailVerified &&
+            normalizedAuthEmail.length >= 3 &&
+            normalizedAuthEmail.length <= FIELD_LIMITS.inviteEmail
+          ) {
+            try {
+              const inviteSnap = await getDoc(
+                doc(db, 'userInvites', emailToInviteId(normalizedAuthEmail))
+              );
+              if (inviteSnap.exists()) {
+                const invData = inviteSnap.data();
+                if (normalizeEmail(String(invData.email ?? '')) === normalizedAuthEmail) {
+                  matchedInvite = {
+                    displayName: String(invData.displayName ?? ''),
+                    hqId: String(invData.hqId ?? ''),
+                    hqName: String(invData.hqName ?? ''),
+                    role: isValidUserRole(invData.role)
+                      ? (invData.role as UserRole)
+                      : 'MR',
+                    status: invData.status === 'blocked' ? 'blocked' : 'active',
+                    managerId: String(invData.managerId ?? ''),
+                    managerName: String(invData.managerName ?? ''),
+                    supervisorIds: Array.isArray(invData.supervisorIds)
+                      ? invData.supervisorIds.map(String).slice(0, 5)
+                      : [],
+                  };
+                }
+              }
+            } catch {
+              // No matching invite accessible; fall back to standard onboarding
+            }
+          }
+
+          const displayName = sanitizeText(
+            matchedInvite?.displayName ||
+              authUser.displayName ||
+              rawEmail.split('@')[0] ||
+              'Sales Representative',
+            FIELD_LIMITS.name
+          );
+          const email = sanitizeText(rawEmail, FIELD_LIMITS.email);
+          const initialRole: UserRole = isPrimaryAdmin
+            ? 'ADMIN'
+            : matchedInvite?.role ?? 'MR';
+          const initialStatus: UserStatus = isPrimaryAdmin
+            ? 'active'
+            : matchedInvite?.status ?? 'active';
+          const initialIsField = isFieldRole({ role: initialRole });
+          const initialHqId = initialIsField ? matchedInvite?.hqId ?? '' : '';
+          const initialHqName = initialIsField
+            ? sanitizeText(matchedInvite?.hqName ?? '', FIELD_LIMITS.name)
+            : '';
+          const initialManagerId = initialIsField ? matchedInvite?.managerId ?? '' : '';
+          const initialManagerName = initialIsField
+            ? sanitizeText(matchedInvite?.managerName ?? '', FIELD_LIMITS.name)
+            : '';
+          const initialSupervisorIds = initialIsField
+            ? (matchedInvite?.supervisorIds ?? []).slice(0, 5)
+            : [];
+
+          await setDoc(userRef, {
+            uid: authUser.uid,
+            displayName,
+            email,
+            hqId: initialHqId,
+            hqName: initialHqName,
+            assignedRouteIds: [],
+            role: initialRole,
+            status: initialStatus,
+            managerId: initialManagerId,
+            managerName: initialManagerName,
+            supervisorIds: initialSupervisorIds,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (!cancelled) {
+          setBootstrapReady(true);
+        }
+      } catch (err) {
+        try {
+          handleFirestoreError(err, OperationType.WRITE, userPath);
+        } catch (wrapped) {
+          if (!cancelled) setFatalError(wrapped as Error);
+        }
+      }
+    };
+
+    void ensureUserProfile();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, authUser, isPrimaryAdmin]);
+
+  // 3a. Current user profile listener (independent of isAdmin/isBlocked so status changes apply live)
+  useEffect(() => {
+    if (!authReady || !authUser || !bootstrapReady) return;
+    const uid = authUser.uid;
+    const unsubProfile = onSnapshot(
+      doc(db, 'users', uid),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as Record<string, unknown>;
+          setProfile(mapUserProfileDoc(uid, data));
+        }
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+        } catch (wrapped) {
+          setFatalError(wrapped as Error);
+        }
+      }
+    );
+
+    return () => {
+      unsubProfile();
+    };
+  }, [authReady, authUser, bootstrapReady]);
+
+  // 3b. Assigned shared HQ listener for active non-admin salespeople mapped to an admin-created HQ
+  useEffect(() => {
+    if (
+      !authReady ||
+      !authUser ||
+      !bootstrapReady ||
+      isBlocked ||
+      isAdmin ||
+      !profile?.hqId
+    ) {
+      setAssignedSharedHq(null);
+      return;
+    }
+    const targetHqId = profile.hqId;
+    const unsubSharedHq = onSnapshot(
+      doc(db, 'hqs', targetHqId),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          setAssignedSharedHq({
+            id: snap.id,
+            code: String(data.code ?? ''),
+            name: String(data.name ?? ''),
+            city: String(data.city ?? ''),
+            state: String(data.state ?? ''),
+            address: String(data.address ?? ''),
+            ownerId: String(data.ownerId ?? ''),
+          });
+        } else {
+          setAssignedSharedHq(null);
+        }
+      },
+      () => {
+        setAssignedSharedHq(null);
+      }
+    );
+    return unsubSharedHq;
+  }, [authReady, authUser, bootstrapReady, isBlocked, isAdmin, profile?.hqId]);
+
+  // 3b-2. Subordinate user profiles listener for non-admin supervisors (ASM / ZSM)
+  useEffect(() => {
+    if (
+      !authReady ||
+      !authUser ||
+      !bootstrapReady ||
+      !profile ||
+      isBlocked ||
+      isAdmin
+    ) {
+      setSubordinateUsers([]);
+      return;
+    }
+
+    const uid = authUser.uid;
+    const directMap = new Map<string, UserProfile>();
+    const chainMap = new Map<string, UserProfile>();
+
+    const syncMerged = () => {
+      const merged = new Map<string, UserProfile>();
+      for (const [k, v] of directMap) {
+        if (k !== uid) merged.set(k, v);
+      }
+      for (const [k, v] of chainMap) {
+        if (k !== uid) merged.set(k, v);
+      }
+      setSubordinateUsers(Array.from(merged.values()));
+    };
+
+    const unsubDirect = onSnapshot(
+      query(collection(db, 'users'), where('managerId', '==', uid)),
+      (snap) => {
+        directMap.clear();
+        for (const d of snap.docs) {
+          directMap.set(d.id, mapUserProfileDoc(d.id, d.data() as Record<string, unknown>));
+        }
+        syncMerged();
+      },
+      () => {
+        directMap.clear();
+        syncMerged();
+      }
+    );
+
+    const unsubChain = onSnapshot(
+      query(collection(db, 'users'), where('supervisorIds', 'array-contains', uid)),
+      (snap) => {
+        chainMap.clear();
+        for (const d of snap.docs) {
+          chainMap.set(d.id, mapUserProfileDoc(d.id, d.data() as Record<string, unknown>));
+        }
+        syncMerged();
+      },
+      () => {
+        chainMap.clear();
+        syncMerged();
+      }
+    );
+
+    return () => {
+      unsubDirect();
+      unsubChain();
+    };
+  }, [authReady, authUser, bootstrapReady, profile?.uid, isBlocked, isAdmin]);
+
+  const accessibleUsers = useMemo(
+    () => getAccessibleUsers(profile, isAdmin ? allUsers : subordinateUsers, isAdmin),
+    [profile, isAdmin, allUsers, subordinateUsers]
+  );
+
+  const accessibleUidSet = useMemo(
+    () => new Set(accessibleUsers.map((u) => u.uid)),
+    [accessibleUsers]
+  );
+
+  const nonAdminMemberKey = useMemo(() => {
+    if (isAdmin) return '';
+    return accessibleUsers
+      .map((u) => u.uid)
+      .sort()
+      .join(',');
+  }, [isAdmin, accessibleUsers]);
+
+  // 3c. Real-time workspace collection listeners (suspended immediately if user is blocked)
+  useEffect(() => {
+    if (!authReady || !authUser || !bootstrapReady || !profile || isBlocked) {
+      if (isBlocked) {
+        setAllUsers([]);
+        setSubordinateUsers([]);
+        setUserInvites([]);
+        setHqs([]);
+        setRoutes([]);
+        setDealers([]);
+        setVisits([]);
+        setFollowUps([]);
+        setAuditLogs([]);
+      }
+      return;
+    }
+
+    const uid = authUser.uid;
+    const memberUids = isAdmin
+      ? []
+      : Array.from(
+          new Set(
+            [uid, ...(nonAdminMemberKey ? nonAdminMemberKey.split(',') : [])].filter(
+              Boolean
+            )
+          )
+        );
+
+    const onErr = (op: OperationType, path: string) => (err: unknown) => {
+      try {
+        handleFirestoreError(err, op, path);
+      } catch (wrapped) {
+        setFatalError(wrapped as Error);
+      }
+    };
+
+    const unsubSettings = onSnapshot(
+      doc(db, 'settings', 'workspace'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as Record<string, unknown>;
+          setHasSettingsDoc(true);
+          const rawGoal = Number(data.dailyVisitGoal);
+          if (
+            Number.isInteger(rawGoal) &&
+            rawGoal >= DAILY_VISIT_GOAL_LIMITS.min &&
+            rawGoal <= DAILY_VISIT_GOAL_LIMITS.max
+          ) {
+            setDailyVisitGoal(rawGoal);
+          }
+          setEodSyncConfig(sanitizeEodAutoSyncConfig(data));
+          setMonthlyArchiveConfig(sanitizeMonthlyArchiveConfig(data));
+        } else {
+          setHasSettingsDoc(false);
+          setDailyVisitGoal(DEFAULT_DAILY_VISIT_GOAL);
+          setEodSyncConfig(DEFAULT_EOD_AUTO_SYNC_CONFIG);
+          setMonthlyArchiveConfig(DEFAULT_MONTHLY_ARCHIVE_CONFIG);
+        }
+      },
+      onErr(OperationType.GET, 'settings/workspace')
+    );
+
+    const unsubUsers = isAdmin
+      ? onSnapshot(
+          collection(db, 'users'),
+          (snap) => {
+            setAllUsers(
+              snap.docs.map((d) =>
+                mapUserProfileDoc(d.id, d.data() as Record<string, unknown>)
+              )
+            );
+          },
+          onErr(OperationType.LIST, 'users')
+        )
+      : () => {};
+
+    const unsubInvites = isAdmin
+      ? onSnapshot(
+          collection(db, 'userInvites'),
+          (snap) => {
+            setUserInvites(
+              snap.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  email: String(data.email ?? ''),
+                  displayName: String(data.displayName ?? ''),
+                  hqId: String(data.hqId ?? ''),
+                  hqName: String(data.hqName ?? ''),
+                  role: isValidUserRole(data.role) ? (data.role as UserRole) : 'MR',
+                  status: data.status === 'blocked' ? 'blocked' : 'active',
+                  managerId: String(data.managerId ?? ''),
+                  managerName: String(data.managerName ?? ''),
+                  supervisorIds: Array.isArray(data.supervisorIds)
+                    ? data.supervisorIds.map(String).slice(0, 5)
+                    : [],
+                  invitedBy: String(data.invitedBy ?? ''),
+                };
+              })
+            );
+          },
+          onErr(OperationType.LIST, 'userInvites')
+        )
+      : () => {};
+
+    const hqQuery = isAdmin
+      ? collection(db, 'hqs')
+      : query(collection(db, 'hqs'), where('ownerId', '==', uid));
+    const unsubHqs = onSnapshot(
+      hqQuery,
+      (snap) => {
+        setHqs(
+          snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              code: String(data.code ?? ''),
+              name: String(data.name ?? ''),
+              city: String(data.city ?? ''),
+              state: String(data.state ?? ''),
+              address: String(data.address ?? ''),
+              ownerId: String(data.ownerId ?? ''),
+            };
+          })
+        );
+      },
+      onErr(OperationType.LIST, 'hqs')
+    );
+
+    const mapRouteDoc = (id: string, data: Record<string, unknown>): Route => ({
+      id,
+      code: String(data.code ?? ''),
+      name: String(data.name ?? ''),
+      hqId: String(data.hqId ?? ''),
+      hqName: String(data.hqName ?? ''),
+      assignedUserId: String(data.assignedUserId ?? ''),
+      assignedUserName: String(data.assignedUserName ?? ''),
+      visitDay: String(data.visitDay ?? 'Flexible'),
+      status: data.status === 'Paused' ? 'Paused' : 'Active',
+      ownerId: String(data.ownerId ?? ''),
+    });
+
+    const mapDealerDoc = (id: string, data: Record<string, unknown>): Dealer => {
+      const rawLat = typeof data.latitude === 'number' ? data.latitude : null;
+      const rawLng = typeof data.longitude === 'number' ? data.longitude : null;
+      const validGps = hasValidGpsCoords(rawLat, rawLng);
+      return {
+        id,
+        code: String(data.code ?? ''),
+        name: String(data.name ?? ''),
+        contactName: String(data.contactName ?? ''),
+        phone: String(data.phone ?? ''),
+        email: String(data.email ?? ''),
+        city: String(data.city ?? ''),
+        address: String(data.address ?? ''),
+        latitude: validGps ? rawLat : null,
+        longitude: validGps ? rawLng : null,
+        routeId: String(data.routeId ?? ''),
+        routeName: String(data.routeName ?? ''),
+        hqId: String(data.hqId ?? ''),
+        hqName: String(data.hqName ?? ''),
+        tier:
+          data.tier === 'Platinum' || data.tier === 'Gold' ? data.tier : 'Standard',
+        creditStatus: data.creditStatus === 'Review' ? 'Review' : 'Good',
+        visitCadenceDays: Number(data.visitCadenceDays ?? 14),
+        productIds: sanitizeProductIds(data.productIds),
+        notes: String(data.notes ?? ''),
+        ownerId: String(data.ownerId ?? ''),
+      };
+    };
+
+    const mapVisitDoc = (id: string, data: Record<string, unknown>): Visit => ({
+      id,
+      dealerId: String(data.dealerId ?? ''),
+      routeId: String(data.routeId ?? ''),
+      hqId: String(data.hqId ?? ''),
+      date: String(data.date ?? todayIso),
+      scheduledTime: String(data.scheduledTime ?? '09:00'),
+      purpose: data.purpose as Visit['purpose'],
+      status: data.status as Visit['status'],
+      checkInTime: String(data.checkInTime ?? ''),
+      checkOutTime: String(data.checkOutTime ?? ''),
+      orderValue: Number(data.orderValue ?? 0),
+      orderItems: sanitizeVisitOrderItems(data.orderItems),
+      discountType: data.discountType === 'amount' ? 'amount' : 'percent',
+      discountPercent:
+        typeof data.discountPercent === 'number' && Number.isFinite(data.discountPercent)
+          ? data.discountPercent
+          : 0,
+      discountAmount:
+        typeof data.discountAmount === 'number' && Number.isFinite(data.discountAmount)
+          ? data.discountAmount
+          : 0,
+      notes: String(data.notes ?? ''),
+      outcome: String(data.outcome ?? ''),
+      ownerId: String(data.ownerId ?? ''),
+    });
+
+    const mapFollowUpDoc = (id: string, data: Record<string, unknown>): FollowUp => ({
+      id,
+      dealerId: String(data.dealerId ?? ''),
+      visitId: String(data.visitId ?? ''),
+      title: String(data.title ?? ''),
+      dueDate: String(data.dueDate ?? todayIso),
+      priority: data.priority === 'High' ? 'High' : 'Normal',
+      completed: Boolean(data.completed),
+      completedDate: String(data.completedDate ?? ''),
+      ownerId: String(data.ownerId ?? ''),
+    });
+
+    const subscribePerMember = <T extends { id: string }>(
+      colName: string,
+      fieldName: string,
+      mapper: (id: string, data: Record<string, unknown>) => T,
+      onMerged: (items: T[]) => void,
+      onOwnLoaded?: () => void
+    ): (() => void) => {
+      const buckets = new Map<string, T[]>();
+      const unsubs: Array<() => void> = [];
+      const flush = () => {
+        const deduped = new Map<string, T>();
+        for (const list of buckets.values()) {
+          for (const item of list) {
+            deduped.set(item.id, item);
+          }
+        }
+        onMerged(Array.from(deduped.values()));
+      };
+      for (const memberUid of memberUids) {
+        const unsub = onSnapshot(
+          query(collection(db, colName), where(fieldName, '==', memberUid)),
+          (snap) => {
+            buckets.set(
+              memberUid,
+              snap.docs.map((d) => mapper(d.id, d.data() as Record<string, unknown>))
+            );
+            flush();
+            if (memberUid === uid && onOwnLoaded) {
+              onOwnLoaded();
+            }
+          },
+          memberUid === uid
+            ? onErr(OperationType.LIST, colName)
+            : () => {
+                buckets.delete(memberUid);
+                flush();
+              }
+        );
+        unsubs.push(unsub);
+      }
+      return () => {
+        for (const u of unsubs) u();
+      };
+    };
+
+    const unsubRoutes = isAdmin
+      ? onSnapshot(
+          collection(db, 'routes'),
+          (snap) => {
+            setRoutes(
+              snap.docs.map((d) =>
+                mapRouteDoc(d.id, d.data() as Record<string, unknown>)
+              )
+            );
+            setRoutesLoaded(true);
+          },
+          onErr(OperationType.LIST, 'routes')
+        )
+      : subscribePerMember(
+          'routes',
+          'assignedUserId',
+          mapRouteDoc,
+          setRoutes,
+          () => setRoutesLoaded(true)
+        );
+
+    const unsubDealers = isAdmin
+      ? onSnapshot(
+          collection(db, 'dealers'),
+          (snap) => {
+            setDealers(
+              snap.docs.map((d) =>
+                mapDealerDoc(d.id, d.data() as Record<string, unknown>)
+              )
+            );
+          },
+          onErr(OperationType.LIST, 'dealers')
+        )
+      : subscribePerMember('dealers', 'ownerId', mapDealerDoc, setDealers);
+
+    const productQuery = isAdmin
+      ? query(collection(db, 'products'), limit(500))
+      : query(
+          collection(db, 'products'),
+          where('status', 'in', ['Active', 'Discontinued']),
+          limit(500)
+        );
+    const unsubProducts = onSnapshot(
+      productQuery,
+      (snap) => {
+        setProducts(
+          snap.docs.map((d) => {
+            const data = d.data();
+            const rawCategory = String(data.category ?? 'Other');
+            const category: ProductCategory = PRODUCT_CATEGORIES.includes(
+              rawCategory as ProductCategory
+            )
+              ? (rawCategory as ProductCategory)
+              : 'Other';
+            const rawTradePrice = Number(data.tradePrice ?? 0);
+            const rawGstPercent = Number(data.gstPercent ?? 0);
+            const tradePrice =
+              Number.isFinite(rawTradePrice) && rawTradePrice >= 0 ? rawTradePrice : 0;
+            const gstPercent =
+              Number.isFinite(rawGstPercent) && rawGstPercent >= 0 && rawGstPercent <= 100
+                ? rawGstPercent
+                : 0;
+            const rawTradePriceWithTax = Number(data.tradePriceWithTax);
+            const tradePriceWithTax =
+              Number.isFinite(rawTradePriceWithTax) && rawTradePriceWithTax >= 0
+                ? rawTradePriceWithTax
+                : calculateTradePriceWithTax(tradePrice, gstPercent);
+            return {
+              id: d.id,
+              code: String(data.code ?? ''),
+              name: String(data.name ?? ''),
+              category,
+              packSize: String(data.packSize ?? ''),
+              mrp: Number(data.mrp ?? 0),
+              tradePrice,
+              gstPercent,
+              tradePriceWithTax,
+              status: data.status === 'Discontinued' ? 'Discontinued' : 'Active',
+              notes: String(data.notes ?? ''),
+              ownerId: String(data.ownerId ?? ''),
+            };
+          })
+        );
+      },
+      onErr(OperationType.LIST, 'products')
+    );
+
+    const unsubVisits = isAdmin
+      ? onSnapshot(
+          collection(db, 'visits'),
+          (snap) => {
+            setVisits(
+              snap.docs.map((d) =>
+                mapVisitDoc(d.id, d.data() as Record<string, unknown>)
+              )
+            );
+          },
+          onErr(OperationType.LIST, 'visits')
+        )
+      : subscribePerMember('visits', 'ownerId', mapVisitDoc, setVisits);
+
+    const unsubFollowUps = isAdmin
+      ? onSnapshot(
+          collection(db, 'followUps'),
+          (snap) => {
+            setFollowUps(
+              snap.docs.map((d) =>
+                mapFollowUpDoc(d.id, d.data() as Record<string, unknown>)
+              )
+            );
+          },
+          onErr(OperationType.LIST, 'followUps')
+        )
+      : subscribePerMember('followUps', 'ownerId', mapFollowUpDoc, setFollowUps);
+
+    const unsubAuditLogs = isAdmin
+      ? onSnapshot(
+          query(
+            collection(db, 'adminAuditLogs'),
+            orderBy('createdAt', 'desc'),
+            limit(100)
+          ),
+          (snap) => {
+            setAuditLogs(
+              snap.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  entityType: data.entityType as AdminAuditEntityType,
+                  entityId: String(data.entityId ?? ''),
+                  entityName: String(data.entityName ?? ''),
+                  action: data.action as AdminAuditAction,
+                  summary: String(data.summary ?? ''),
+                  changes: Array.isArray(data.changes) ? data.changes.map(String) : [],
+                  actorUid: String(data.actorUid ?? ''),
+                  actorName: String(data.actorName ?? ''),
+                  actorEmail: String(data.actorEmail ?? ''),
+                  occurredAtIso: String(data.occurredAtIso ?? ''),
+                };
+              })
+            );
+          },
+          onErr(OperationType.LIST, 'adminAuditLogs')
+        )
+      : () => {
+          setAuditLogs([]);
+        };
+
+    return () => {
+      unsubSettings();
+      unsubUsers();
+      unsubInvites();
+      unsubHqs();
+      unsubRoutes();
+      unsubDealers();
+      unsubProducts();
+      unsubVisits();
+      unsubFollowUps();
+      unsubAuditLogs();
+    };
+  }, [
+    authReady,
+    authUser,
+    bootstrapReady,
+    profile?.uid,
+    isBlocked,
+    isAdmin,
+    nonAdminMemberKey,
+  ]);
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => {
+      setMapsQuotaExceeded(true);
+    };
+    window.addEventListener(GMP_QUOTA_EVENT, handleQuotaExceeded);
+    return () => window.removeEventListener(GMP_QUOTA_EVENT, handleQuotaExceeded);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = window.setTimeout(() => setToastMessage(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toastMessage]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVisitModalOpen(false);
+        setDealerModalOpen(false);
+        setEditingDealer(null);
+        setProductModalOpen(false);
+        setEditingProduct(null);
+        setMappingProductId(null);
+        setCompletingVisitId(null);
+        setSelectedVisitId(null);
+        setSelectedVisitAutoEditOrder(false);
+        setSelectedDealerId(null);
+        setMonthlySummaryModalOpen(false);
+        setMobileNavOpen(false);
+        setDailyRouteModalOpen(false);
+        setDailyRouteDismissedDate(todayIso);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [todayIso]);
+
+  const mergedHqs = useMemo(() => {
+    if (!assignedSharedHq) return hqs;
+    return hqs.some((h) => h.id === assignedSharedHq.id)
+      ? hqs
+      : [assignedSharedHq, ...hqs];
+  }, [hqs, assignedSharedHq]);
+
+  const usersPoolById = useMemo(
+    () => new Map((isAdmin ? allUsers : accessibleUsers).map((u) => [u.uid, u])),
+    [isAdmin, allUsers, accessibleUsers]
+  );
+
+  const hasSubordinates = !isAdmin && accessibleUsers.length > 1;
+  const effectiveScope =
+    isAdmin || hasSubordinates
+      ? adminScopeUserId !== 'all' && !accessibleUidSet.has(adminScopeUserId)
+        ? 'all'
+        : adminScopeUserId
+      : 'all';
+
+  const selectableRoutes = useMemo(
+    () => getSelectableRoutesForUser(profile, routes, accessibleUsers, isAdmin),
+    [profile, routes, accessibleUsers, isAdmin]
+  );
+
+  const scopedRoutes = useMemo(
+    () =>
+      effectiveScope === 'all'
+        ? routes
+        : routes.filter(
+            (r) => r.ownerId === effectiveScope || r.assignedUserId === effectiveScope
+          ),
+    [routes, effectiveScope]
+  );
+
+  const activeDailyRoute = useMemo(
+    () => getActiveDailyRoute(profile, selectableRoutes, todayIso),
+    [profile, selectableRoutes, todayIso]
+  );
+
+  const isFirstLoginDailyRoutePrompt = useMemo(
+    () =>
+      shouldPromptDailyRouteSelection({
+        profile,
+        isAdmin,
+        routesLoaded,
+        routes: selectableRoutes,
+        todayIso,
+        dismissedForDate: dailyRouteDismissedDate,
+      }),
+    [profile, isAdmin, routesLoaded, selectableRoutes, todayIso, dailyRouteDismissedDate]
+  );
+
+  const scopedDealers = useMemo(
+    () => filterRecordsByOwner(dealers, effectiveScope),
+    [dealers, effectiveScope]
+  );
+
+  const scopedVisits = useMemo(
+    () => filterRecordsByOwner(visits, effectiveScope),
+    [visits, effectiveScope]
+  );
+
+  const scopedFollowUps = useMemo(
+    () => filterRecordsByOwner(followUps, effectiveScope),
+    [followUps, effectiveScope]
+  );
+
+  const dealersById = useMemo(
+    () => new Map(dealers.map((d) => [d.id, d])),
+    [dealers]
+  );
+
+  const enrichedDealers = useMemo(
+    () => enrichDealers(scopedDealers, scopedVisits, scopedFollowUps, todayIso),
+    [scopedDealers, scopedVisits, scopedFollowUps, todayIso]
+  );
+
+  const todayVisits = useMemo(
+    () => scopedVisits.filter((v) => v.date === todayIso && v.status !== 'Cancelled'),
+    [scopedVisits, todayIso]
+  );
+
+  const hasLegacySample = useMemo(
+    () => hasLegacySampleData(hqs, routes, dealers),
+    [hqs, routes, dealers]
+  );
+
+  const filteredVisits = useMemo(
+    () => filterVisits(scopedVisits, dealers, routes, visitFilters),
+    [scopedVisits, dealers, routes, visitFilters]
+  );
+
+  const filteredDealers = useMemo(
+    () => filterDealers(enrichedDealers, dealerFilters),
+    [enrichedDealers, dealerFilters]
+  );
+
+  const validProductIdSet = useMemo(
+    () => new Set(products.map((p) => p.id)),
+    [products]
+  );
+
+  const adminDealersByProductId = useMemo(
+    () => buildProductDealerMap(products, dealers),
+    [products, dealers]
+  );
+
+  const mappingProduct = useMemo(
+    () =>
+      mappingProductId
+        ? products.find((p) => p.id === mappingProductId) ?? null
+        : null,
+    [mappingProductId, products]
+  );
+
+  const openFollowUps = useMemo(
+    () => scopedFollowUps.filter((f) => !f.completed),
+    [scopedFollowUps]
+  );
+
+  const activeRouteCount = useMemo(
+    () => scopedRoutes.filter((r) => r.status === 'Active').length,
+    [scopedRoutes]
+  );
+
+  const selectedVisit = useMemo(
+    () => visits.find((v) => v.id === selectedVisitId) ?? null,
+    [visits, selectedVisitId]
+  );
+
+  const completingVisit = useMemo(
+    () => visits.find((v) => v.id === completingVisitId) ?? null,
+    [visits, completingVisitId]
+  );
+
+  const selectedDealer = useMemo(
+    () => enrichedDealers.find((d) => d.id === selectedDealerId) ?? null,
+    [enrichedDealers, selectedDealerId]
+  );
+
+  const handleSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        msg.includes('popup-closed-by-user')
+      ) {
+        return;
+      }
+      if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+        setAuthError(
+          'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.'
+        );
+      } else if (
+        code === 'auth/unauthorized-domain' ||
+        msg.includes('unauthorized-domain')
+      ) {
+        setAuthError(
+          'This domain is not yet authorized for Google sign-in. Open the app from its preview URL or add this domain in Firebase Auth settings.'
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError('Network error while signing in. Check your connection and try again.');
+      } else {
+        setAuthError(msg);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAuthorizeSheets = async (): Promise<string | null> => {
+    if (!isAdmin) return null;
+    const { accessToken } = await signInWithGoogleWorkspace();
+    setHasSheetsToken(Boolean(accessToken));
+    return accessToken;
+  };
+
+  const handleUpdateLinkedSheet = (
+    info: SpreadsheetInfo | null,
+    syncedAt?: string | null
+  ) => {
+    if (!isAdmin) return;
+    setLinkedSheet(info);
+    const nextSynced = syncedAt === undefined ? lastSyncedAt : syncedAt;
+    setLastSyncedAt(nextSynced);
+    if (!authUser) return;
+    const key = `fieldline_linked_sheet_${authUser.uid}`;
+    try {
+      if (info) {
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({ info, lastSyncedAt: nextSynced })
+        );
+      } else {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const handleCommitSheetImport = async (preview: SheetImportPreview) => {
+    if (!authUser || !isAdmin) return;
+    const existingHqIds = new Set(hqs.map((h) => h.id));
+    const existingRouteIds = new Set(routes.map((r) => r.id));
+    const existingProductIds = new Set(products.map((p) => p.id));
+    const existingDealerIds = new Set(dealers.map((d) => d.id));
+    const existingVisitIds = new Set(visits.map((v) => v.id));
+    const existingFollowUpIds = new Set(followUps.map((f) => f.id));
+
+    const commitInChunks = async (
+      ops: Array<(batch: ReturnType<typeof writeBatch>) => void>
+    ) => {
+      const CHUNK = 4;
+      for (let i = 0; i < ops.length; i += CHUNK) {
+        const batch = writeBatch(db);
+        for (const fn of ops.slice(i, i + CHUNK)) {
+          fn(batch);
+        }
+        await batch.commit();
+      }
+    };
+
+    const salespersonIds = new Set(
+      allUsers.filter((u) => isSalesperson(u)).map((u) => u.uid)
+    );
+    const importableHqs = isAdmin ? preview.hqs : [];
+    const importableRoutes = isAdmin
+      ? preview.routes.filter((rt) => salespersonIds.has(rt.assignedUserId))
+      : [];
+    const importableProducts = isAdmin ? preview.products : [];
+
+    try {
+      if (importableHqs.length > 0) {
+        await commitInChunks(
+          importableHqs.map((hq) => (batch) => {
+            const ref = doc(db, 'hqs', hq.id);
+            if (existingHqIds.has(hq.id)) {
+              batch.update(ref, {
+                code: hq.code,
+                name: hq.name,
+                city: hq.city,
+                state: hq.state,
+                address: hq.address,
+                ownerId: hq.ownerId,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(ref, {
+                code: hq.code,
+                name: hq.name,
+                city: hq.city,
+                state: hq.state,
+                address: hq.address,
+                ownerId: hq.ownerId,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          })
+        );
+      }
+
+      if (importableRoutes.length > 0) {
+        await commitInChunks(
+          importableRoutes.map((rt) => (batch) => {
+            const ref = doc(db, 'routes', rt.id);
+            if (existingRouteIds.has(rt.id)) {
+              batch.update(ref, {
+                code: rt.code,
+                name: rt.name,
+                hqId: rt.hqId,
+                hqName: rt.hqName,
+                assignedUserId: rt.assignedUserId,
+                assignedUserName: rt.assignedUserName,
+                visitDay: rt.visitDay,
+                status: rt.status,
+                ownerId: rt.assignedUserId,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(ref, {
+                code: rt.code,
+                name: rt.name,
+                hqId: rt.hqId,
+                hqName: rt.hqName,
+                assignedUserId: rt.assignedUserId,
+                assignedUserName: rt.assignedUserName,
+                visitDay: rt.visitDay,
+                status: rt.status,
+                ownerId: rt.assignedUserId,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          })
+        );
+      }
+
+      if (importableProducts.length > 0) {
+        await commitInChunks(
+          importableProducts.map((prod) => (batch) => {
+            const ref = doc(db, 'products', prod.id);
+            const pricing = sanitizeProductPricing(prod.tradePrice, prod.gstPercent);
+            if (existingProductIds.has(prod.id)) {
+              batch.update(ref, {
+                code: prod.code,
+                name: prod.name,
+                category: prod.category,
+                packSize: prod.packSize,
+                mrp: prod.mrp,
+                tradePrice: pricing.tradePrice,
+                gstPercent: pricing.gstPercent,
+                tradePriceWithTax: pricing.tradePriceWithTax,
+                status: prod.status,
+                notes: prod.notes,
+                ownerId: prod.ownerId,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(ref, {
+                code: prod.code,
+                name: prod.name,
+                category: prod.category,
+                packSize: prod.packSize,
+                mrp: prod.mrp,
+                tradePrice: pricing.tradePrice,
+                gstPercent: pricing.gstPercent,
+                tradePriceWithTax: pricing.tradePriceWithTax,
+                status: prod.status,
+                notes: prod.notes,
+                ownerId: prod.ownerId,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          })
+        );
+      }
+
+      await commitInChunks(
+        preview.dealers.map((dlr) => (batch) => {
+          const ref = doc(db, 'dealers', dlr.id);
+          const validGps = hasValidGpsCoords(dlr.latitude, dlr.longitude);
+          const latitude = validGps ? (dlr.latitude as number) : null;
+          const longitude = validGps ? (dlr.longitude as number) : null;
+          const productIds = Array.isArray(dlr.productIds) ? dlr.productIds : [];
+          if (existingDealerIds.has(dlr.id)) {
+            batch.update(ref, {
+              name: dlr.name,
+              contactName: dlr.contactName,
+              phone: dlr.phone,
+              email: dlr.email,
+              city: dlr.city,
+              address: dlr.address,
+              latitude,
+              longitude,
+              routeId: dlr.routeId,
+              routeName: dlr.routeName,
+              hqId: dlr.hqId,
+              hqName: dlr.hqName,
+              tier: dlr.tier,
+              creditStatus: dlr.creditStatus,
+              visitCadenceDays: dlr.visitCadenceDays,
+              productIds,
+              notes: dlr.notes,
+              ...(isAdmin ? { ownerId: dlr.ownerId } : {}),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(ref, {
+              code: dlr.code,
+              name: dlr.name,
+              contactName: dlr.contactName,
+              phone: dlr.phone,
+              email: dlr.email,
+              city: dlr.city,
+              address: dlr.address,
+              latitude,
+              longitude,
+              routeId: dlr.routeId,
+              routeName: dlr.routeName,
+              hqId: dlr.hqId,
+              hqName: dlr.hqName,
+              tier: dlr.tier,
+              creditStatus: dlr.creditStatus,
+              visitCadenceDays: dlr.visitCadenceDays,
+              productIds,
+              notes: dlr.notes,
+              ownerId: isAdmin ? dlr.ownerId : authUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        })
+      );
+
+      const visitOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      for (const vis of preview.visits) {
+        const ref = doc(db, 'visits', vis.id);
+        const orderItems = Array.isArray(vis.orderItems) ? vis.orderItems : [];
+        if (existingVisitIds.has(vis.id)) {
+          if (isAdmin) {
+            visitOps.push((batch) => {
+              batch.update(ref, {
+                routeId: vis.routeId,
+                hqId: vis.hqId,
+                date: vis.date,
+                scheduledTime: vis.scheduledTime,
+                purpose: vis.purpose,
+                status: vis.status,
+                checkInTime: vis.checkInTime,
+                checkOutTime: vis.checkOutTime,
+                orderValue: vis.orderValue,
+                orderItems,
+                discountType: vis.discountType === 'amount' ? 'amount' : 'percent',
+                discountPercent: vis.discountPercent ?? 0,
+                discountAmount: vis.discountAmount ?? 0,
+                outcome: vis.outcome,
+                notes: vis.notes,
+                ownerId: vis.ownerId,
+                updatedAt: serverTimestamp(),
+              });
+            });
+          }
+        } else {
+          visitOps.push((batch) => {
+            batch.set(ref, {
+              dealerId: vis.dealerId,
+              routeId: vis.routeId,
+              hqId: vis.hqId,
+              date: vis.date,
+              scheduledTime: vis.scheduledTime,
+              purpose: vis.purpose,
+              status: vis.status,
+              checkInTime: vis.checkInTime,
+              checkOutTime: vis.checkOutTime,
+              orderValue: vis.orderValue,
+              orderItems,
+              discountType: vis.discountType === 'amount' ? 'amount' : 'percent',
+              discountPercent: vis.discountPercent ?? 0,
+              discountAmount: vis.discountAmount ?? 0,
+              outcome: vis.outcome,
+              notes: vis.notes,
+              ownerId: isAdmin ? vis.ownerId : authUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      await commitInChunks(visitOps);
+
+      await commitInChunks(
+        preview.followUps.map((fu) => (batch) => {
+          const ref = doc(db, 'followUps', fu.id);
+          if (existingFollowUpIds.has(fu.id)) {
+            batch.update(ref, {
+              completed: fu.completed,
+              completedDate: fu.completedDate,
+              ...(isAdmin
+                ? {
+                    title: fu.title,
+                    dueDate: fu.dueDate,
+                    priority: fu.priority,
+                    ownerId: fu.ownerId,
+                  }
+                : {}),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(ref, {
+              dealerId: fu.dealerId,
+              visitId: fu.visitId,
+              title: fu.title,
+              dueDate: fu.dueDate,
+              priority: fu.priority,
+              completed: fu.completed,
+              completedDate: fu.completedDate,
+              ownerId: isAdmin ? fu.ownerId : authUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        })
+      );
+
+      const importedCount =
+        importableHqs.length +
+        importableRoutes.length +
+        importableProducts.length +
+        preview.dealers.length +
+        preview.visits.length +
+        preview.followUps.length;
+      setToastMessage(`Imported ${importedCount} validated records from Google Sheets.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'sheets-import');
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      clearWorkspaceAccessToken();
+      setHasSheetsToken(false);
+      setLogoutConfirmOpen(false);
+      setMobileNavOpen(false);
+      setSelectedVisitId(null);
+      setSelectedDealerId(null);
+      setMonthlySummaryModalOpen(false);
+      setDailyRouteModalOpen(false);
+      setConfirmedOrder(null);
+      setAdminScopeUserId('all');
+      await signOut(auth);
+      setActiveSection('overview');
+    } catch (err) {
+      console.error('Sign out failed:', err);
+      setToastMessage('Unable to log out right now. Please try again.');
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!logoutConfirmOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !signingOut) {
+        setLogoutConfirmOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [logoutConfirmOpen, signingOut]);
+
+  const openNewVisitModal = (dealerId?: string) => {
+    setVisitModalMode('visit');
+    setVisitModalDealerId(dealerId);
+    setVisitModalOpen(true);
+  };
+
+  const openTelephonicOrderModal = (dealerId?: string) => {
+    setVisitModalMode('telephonic');
+    setVisitModalDealerId(dealerId);
+    setVisitModalOpen(true);
+  };
+
+  const openNewDealerModal = () => {
+    setEditingDealer(null);
+    setDealerModalOpen(true);
+  };
+
+  const openEditDealerModal = (dealer: Dealer) => {
+    setEditingDealer(dealer);
+    setDealerModalOpen(true);
+  };
+
+  const commitBatchedUpdates = async (
+    ops: Array<(batch: ReturnType<typeof writeBatch>) => void>
+  ) => {
+    const CHUNK = 150;
+    for (let i = 0; i < ops.length; i += CHUNK) {
+      const batch = writeBatch(db);
+      for (const fn of ops.slice(i, i + CHUNK)) {
+        fn(batch);
+      }
+      await batch.commit();
+    }
+  };
+
+  const recordAdminAuditLog = async (entry: {
+    entityType: AdminAuditEntityType;
+    entityId: string;
+    entityName: string;
+    action: AdminAuditAction;
+    summary: string;
+    changes: string[];
+  }) => {
+    if (!isAdmin || !authUser) return;
+    const logId = makeDocId('log');
+    const safeEntityId =
+      entry.entityId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'workspace';
+    const safeEntityName =
+      sanitizeText(entry.entityName, AUDIT_LIMITS.entityName) || 'Workspace Record';
+    const safeSummary =
+      sanitizeText(entry.summary, AUDIT_LIMITS.summary) || 'Updated record';
+    const safeChanges = entry.changes
+      .map((item) => sanitizeText(item, AUDIT_LIMITS.changeItem))
+      .filter((item) => item.length > 0)
+      .slice(0, AUDIT_LIMITS.maxChanges);
+    const actorName =
+      sanitizeText(
+        profile?.displayName || authUser.displayName || authUser.email || 'Admin',
+        FIELD_LIMITS.name
+      ) || 'Admin';
+    const actorEmail =
+      sanitizeText(profile?.email || authUser.email || 'admin@fieldline.app', FIELD_LIMITS.email);
+
+    try {
+      await setDoc(doc(db, 'adminAuditLogs', logId), {
+        entityType: entry.entityType,
+        entityId: safeEntityId,
+        entityName: safeEntityName,
+        action: entry.action,
+        summary: safeSummary,
+        changes: safeChanges,
+        actorUid: authUser.uid,
+        actorName,
+        actorEmail: actorEmail.length >= 3 ? actorEmail : 'admin@fieldline.app',
+        occurredAtIso: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `adminAuditLogs/${logId}`);
+    }
+  };
+
+  const roleLabel = (role: UserRole) => formatRoleLabel(role);
+  const statusLabel = (status: UserStatus) =>
+    status === 'blocked' ? 'Blocked' : 'Active';
+
+  const resolveValidatedManager = (
+    targetUid: string | undefined,
+    targetRole: UserRole,
+    requestedManagerId: string,
+    usersPool: UserProfile[]
+  ): { managerId: string; managerName: string } => {
+    if (!isFieldRole({ role: targetRole }) || !requestedManagerId) {
+      return { managerId: '', managerName: '' };
+    }
+    const eligible = getEligibleManagers(usersPool, targetRole, targetUid);
+    const matched = eligible.find((u) => u.uid === requestedManagerId);
+    if (!matched) {
+      return { managerId: '', managerName: '' };
+    }
+    return {
+      managerId: matched.uid,
+      managerName: sanitizeText(matched.displayName, FIELD_LIMITS.name),
+    };
+  };
+
+  const appendHierarchyCascadeOps = (
+    ops: Array<(batch: ReturnType<typeof writeBatch>) => void>,
+    projectedUsers: UserProfile[],
+    alreadyWrittenUids: Set<string>,
+    renamedUid?: { uid: string; nextName: string }
+  ) => {
+    // Clear any broken manager pointers (e.g. manager deleted or demoted below subordinate)
+    const clearedManagerUids = new Set<string>();
+    const sanitizedUsers = projectedUsers.map((u) => {
+      if (!u.managerId) return u;
+      if (!isFieldRole(u)) {
+        clearedManagerUids.add(u.uid);
+        return { ...u, managerId: '', managerName: '' };
+      }
+      const eligible = getEligibleManagers(projectedUsers, u.role, u.uid);
+      const mgr = eligible.find((m) => m.uid === u.managerId);
+      if (!mgr) {
+        clearedManagerUids.add(u.uid);
+        return { ...u, managerId: '', managerName: '' };
+      }
+      if (renamedUid && mgr.uid === renamedUid.uid && u.managerName !== renamedUid.nextName) {
+        clearedManagerUids.add(u.uid);
+        return { ...u, managerName: renamedUid.nextName };
+      }
+      return u;
+    });
+
+    const supervisorUpdatesList = computeCascadeSupervisorUpdates(sanitizedUsers);
+    const supervisorUpdatesByUid = new Map(
+      supervisorUpdatesList.map((entry) => [entry.uid, entry.supervisorIds])
+    );
+    const touchedUids = new Set<string>([
+      ...Array.from(clearedManagerUids),
+      ...Array.from(supervisorUpdatesByUid.keys()),
+    ]);
+
+    for (const uid of touchedUids) {
+      if (alreadyWrittenUids.has(uid)) continue;
+      const u = sanitizedUsers.find((item) => item.uid === uid);
+      if (!u) continue;
+      const nextSups = supervisorUpdatesByUid.get(uid) ?? u.supervisorIds ?? [];
+      ops.push((batch) => {
+        batch.update(doc(db, 'users', uid), {
+          managerId: u.managerId ?? '',
+          managerName: sanitizeText(u.managerName ?? '', FIELD_LIMITS.name),
+          supervisorIds: nextSups,
+          updatedAt: serverTimestamp(),
+        });
+      });
+      const inv = userInvites.find(
+        (item) => normalizeEmail(item.email) === normalizeEmail(u.email)
+      );
+      if (inv) {
+        ops.push((batch) => {
+          batch.update(doc(db, 'userInvites', inv.id), {
+            managerId: u.managerId ?? '',
+            managerName: sanitizeText(u.managerName ?? '', FIELD_LIMITS.name),
+            supervisorIds: nextSups,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+    }
+
+    // Keep pending invites whose manager changed/removed in sync
+    const activeEmails = new Set(sanitizedUsers.map((u) => normalizeEmail(u.email)));
+    for (const inv of userInvites) {
+      if (activeEmails.has(normalizeEmail(inv.email))) continue;
+      if (!inv.managerId) continue;
+      const resolved = resolveValidatedManager(
+        undefined,
+        inv.role,
+        inv.managerId,
+        sanitizedUsers
+      );
+      const nextSups = resolved.managerId
+        ? computeSupervisorIds(null, resolved.managerId, sanitizedUsers)
+        : [];
+      const prevSups = inv.supervisorIds ?? [];
+      const supsChanged =
+        nextSups.length !== prevSups.length ||
+        nextSups.some((id, idx) => id !== prevSups[idx]);
+      if (
+        resolved.managerId !== inv.managerId ||
+        resolved.managerName !== (inv.managerName ?? '') ||
+        supsChanged
+      ) {
+        ops.push((batch) => {
+          batch.update(doc(db, 'userInvites', inv.id), {
+            managerId: resolved.managerId,
+            managerName: resolved.managerName,
+            supervisorIds: nextSups,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+    }
+  };
+
+  const handleAdminEditUser = async (
+    targetUser: UserProfile,
+    input: UserEditFormInput
+  ) => {
+    if (!isAdmin) return;
+    const isLocked =
+      targetUser.uid === authUser?.uid ||
+      targetUser.email.toLowerCase() === ADMIN_EMAIL;
+    const nextName = sanitizeText(input.displayName, FIELD_LIMITS.name);
+    const nextRole: UserRole = isLocked ? targetUser.role : input.role;
+    const nextIsField = isFieldRole({ role: nextRole });
+    const currentStatus: UserStatus = isUserBlocked(targetUser) ? 'blocked' : 'active';
+    const nextStatus: UserStatus = isLocked ? currentStatus : input.status;
+    const nextHq =
+      nextIsField && input.hqId
+        ? hqs.find((h) => h.id === input.hqId)
+        : undefined;
+    const nextHqId = nextIsField ? nextHq?.id ?? '' : '';
+    const nextHqName = nextIsField
+      ? sanitizeText(nextHq?.name ?? '', FIELD_LIMITS.name)
+      : '';
+
+    const requestedManagerId =
+      input.managerId !== undefined ? input.managerId : targetUser.managerId ?? '';
+    const validatedMgr = resolveValidatedManager(
+      targetUser.uid,
+      nextRole,
+      requestedManagerId,
+      allUsers
+    );
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(targetUser.uid, validatedMgr.managerId, allUsers)
+      : [];
+
+    const diff = buildFieldChangeEntries([
+      { label: 'Name', before: targetUser.displayName, after: nextName },
+      { label: 'Role', before: roleLabel(targetUser.role), after: roleLabel(nextRole) },
+      { label: 'HQ', before: targetUser.hqName, after: nextHqName },
+      {
+        label: 'Reports To',
+        before: targetUser.managerName || 'None',
+        after: validatedMgr.managerName || 'None',
+      },
+      {
+        label: 'Status',
+        before: statusLabel(currentStatus),
+        after: statusLabel(nextStatus),
+      },
+    ]);
+
+    if (diff.changes.length === 0) {
+      setToastMessage('No changes to save.');
+      return;
+    }
+
+    const path = `users/${targetUser.uid}`;
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.update(doc(db, 'users', targetUser.uid), {
+            displayName: nextName,
+            role: nextRole,
+            hqId: nextHqId,
+            hqName: nextHqName,
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        },
+      ];
+
+      const matchingInvite = userInvites.find(
+        (inv) => normalizeEmail(inv.email) === normalizeEmail(targetUser.email)
+      );
+      if (matchingInvite) {
+        ops.push((batch) => {
+          batch.update(doc(db, 'userInvites', matchingInvite.id), {
+            displayName: nextName,
+            role: nextRole,
+            hqId: nextHqId,
+            hqName: nextHqName,
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+
+      if (nextName !== targetUser.displayName) {
+        const assignedRoutes = routes.filter(
+          (r) => r.assignedUserId === targetUser.uid
+        );
+        for (const rt of assignedRoutes) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'routes', rt.id), {
+              assignedUserName: nextName,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+
+      const projectedUsers = allUsers.map((u) =>
+        u.uid === targetUser.uid
+          ? {
+              ...u,
+              displayName: nextName,
+              role: nextRole,
+              hqId: nextHqId,
+              hqName: nextHqName,
+              managerId: validatedMgr.managerId,
+              managerName: validatedMgr.managerName,
+              supervisorIds: nextSupervisorIds,
+              status: nextStatus,
+            }
+          : u
+      );
+      appendHierarchyCascadeOps(
+        ops,
+        projectedUsers,
+        new Set([targetUser.uid]),
+        nextName !== targetUser.displayName
+          ? { uid: targetUser.uid, nextName }
+          : undefined
+      );
+
+      await commitBatchedUpdates(ops);
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: nextName,
+        action:
+          currentStatus !== nextStatus
+            ? nextStatus === 'blocked'
+              ? 'block'
+              : 'unblock'
+            : 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`Updated ${nextName} (${formatRoleBadge(nextRole)}).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminEditInvite = async (
+    invite: UserInvite,
+    input: UserEditFormInput
+  ) => {
+    if (!isAdmin) return;
+    const nextName = sanitizeText(input.displayName, FIELD_LIMITS.name);
+    const nextRole: UserRole = input.role;
+    const nextIsField = isFieldRole({ role: nextRole });
+    const currentStatus: UserStatus = isUserBlocked(invite) ? 'blocked' : 'active';
+    const nextStatus: UserStatus = input.status;
+    const nextHq =
+      nextIsField && input.hqId
+        ? hqs.find((h) => h.id === input.hqId)
+        : undefined;
+    const nextHqId = nextIsField ? nextHq?.id ?? '' : '';
+    const nextHqName = nextIsField
+      ? sanitizeText(nextHq?.name ?? '', FIELD_LIMITS.name)
+      : '';
+    const requestedManagerId =
+      input.managerId !== undefined ? input.managerId : invite.managerId ?? '';
+    const validatedMgr = resolveValidatedManager(
+      undefined,
+      nextRole,
+      requestedManagerId,
+      allUsers
+    );
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(null, validatedMgr.managerId, allUsers)
+      : [];
+
+    const diff = buildFieldChangeEntries([
+      { label: 'Name', before: invite.displayName, after: nextName },
+      { label: 'Role', before: roleLabel(invite.role), after: roleLabel(nextRole) },
+      { label: 'HQ', before: invite.hqName, after: nextHqName },
+      {
+        label: 'Reports To',
+        before: invite.managerName || 'None',
+        after: validatedMgr.managerName || 'None',
+      },
+      {
+        label: 'Status',
+        before: statusLabel(currentStatus),
+        after: statusLabel(nextStatus),
+      },
+    ]);
+
+    if (diff.changes.length === 0) {
+      setToastMessage('No changes to save.');
+      return;
+    }
+
+    const path = `userInvites/${invite.id}`;
+    try {
+      await updateDoc(doc(db, 'userInvites', invite.id), {
+        displayName: nextName,
+        role: nextRole,
+        hqId: nextHqId,
+        hqName: nextHqName,
+        managerId: validatedMgr.managerId,
+        managerName: validatedMgr.managerName,
+        supervisorIds: nextSupervisorIds,
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: nextName,
+        action:
+          currentStatus !== nextStatus
+            ? nextStatus === 'blocked'
+              ? 'block'
+              : 'unblock'
+            : 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`Updated invited user ${nextName}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminEditHQ = async (hq: HQ, input: HQFormInput) => {
+    if (!isAdmin) return;
+    const nextCode = sanitizeText(input.code.toUpperCase(), FIELD_LIMITS.code);
+    const nextName = sanitizeText(input.name, FIELD_LIMITS.name);
+    const nextCity = sanitizeText(input.city, FIELD_LIMITS.city);
+    const nextState = sanitizeText(input.state, FIELD_LIMITS.state);
+    const nextAddress = sanitizeText(input.address, FIELD_LIMITS.address);
+
+    const diff = buildFieldChangeEntries([
+      { label: 'Code', before: hq.code, after: nextCode },
+      { label: 'Name', before: hq.name, after: nextName },
+      { label: 'City', before: hq.city, after: nextCity },
+      { label: 'State', before: hq.state, after: nextState },
+      { label: 'Address', before: hq.address, after: nextAddress },
+    ]);
+
+    if (diff.changes.length === 0) {
+      setToastMessage('No changes to save.');
+      return;
+    }
+
+    const path = `hqs/${hq.id}`;
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.update(doc(db, 'hqs', hq.id), {
+            code: nextCode,
+            name: nextName,
+            city: nextCity,
+            state: nextState,
+            address: nextAddress,
+            updatedAt: serverTimestamp(),
+          });
+        },
+      ];
+
+      if (nextName !== hq.name) {
+        for (const u of allUsers.filter((item) => item.hqId === hq.id)) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'users', u.uid), {
+              hqName: nextName,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+        for (const inv of userInvites.filter((item) => item.hqId === hq.id)) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'userInvites', inv.id), {
+              hqName: nextName,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+        for (const rt of routes.filter((item) => item.hqId === hq.id)) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'routes', rt.id), {
+              hqName: nextName,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+        for (const dlr of dealers.filter((item) => item.hqId === hq.id)) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'dealers', dlr.id), {
+              hqName: nextName,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+
+      await commitBatchedUpdates(ops);
+      await recordAdminAuditLog({
+        entityType: 'hq',
+        entityId: hq.id,
+        entityName: nextName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`Updated HQ ${nextName}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminEditRoute = async (route: Route, input: RouteFormInput) => {
+    if (!isAdmin) return;
+    const parentHq = hqs.find((h) => h.id === input.hqId);
+    if (!parentHq) return;
+    const requestedUserId = input.assignedUserId || route.assignedUserId;
+    const nextUser = allUsers.find(
+      (u) => u.uid === requestedUserId && isSalesperson(u)
+    );
+    if (!nextUser) {
+      setToastMessage('Routes can only be assigned to a registered Salesperson.');
+      return;
+    }
+    const oldUser = allUsers.find((u) => u.uid === route.assignedUserId);
+
+    const nextCode = sanitizeText(input.code.toUpperCase(), FIELD_LIMITS.code);
+    const nextName = sanitizeText(input.name, FIELD_LIMITS.name);
+    const nextHqId = parentHq.id;
+    const nextHqName = sanitizeText(parentHq.name, FIELD_LIMITS.name);
+    const nextVisitDay = sanitizeText(input.visitDay, FIELD_LIMITS.visitDay);
+    const nextStatus = input.status;
+    const nextUserId = nextUser.uid;
+    const nextUserName = sanitizeText(nextUser.displayName, FIELD_LIMITS.name);
+
+    const diff = buildFieldChangeEntries([
+      { label: 'Code', before: route.code, after: nextCode },
+      { label: 'Name', before: route.name, after: nextName },
+      { label: 'HQ', before: route.hqName, after: nextHqName },
+      { label: 'Salesperson', before: route.assignedUserName, after: nextUserName },
+      { label: 'Visit Day', before: route.visitDay, after: nextVisitDay },
+      { label: 'Status', before: route.status, after: nextStatus },
+    ]);
+
+    if (diff.changes.length === 0) {
+      setToastMessage('No changes to save.');
+      return;
+    }
+
+    const path = `routes/${route.id}`;
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.update(doc(db, 'routes', route.id), {
+            code: nextCode,
+            name: nextName,
+            hqId: nextHqId,
+            hqName: nextHqName,
+            assignedUserId: nextUserId,
+            assignedUserName: nextUserName,
+            visitDay: nextVisitDay,
+            status: nextStatus,
+            ownerId: nextUserId,
+            updatedAt: serverTimestamp(),
+          });
+        },
+      ];
+
+      const userChanged = nextUserId !== route.assignedUserId;
+      if (userChanged) {
+        if (oldUser && oldUser.uid !== nextUserId) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'users', oldUser.uid), {
+              assignedRouteIds: oldUser.assignedRouteIds.filter((id) => id !== route.id),
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+        if (nextUser) {
+          const nextAssigned = Array.from(
+            new Set([...nextUser.assignedRouteIds, route.id])
+          ).slice(0, FIELD_LIMITS.maxAssignedRoutes);
+          ops.push((batch) => {
+            batch.update(doc(db, 'users', nextUser.uid), {
+              assignedRouteIds: nextAssigned,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+
+      if (nextName !== route.name || nextHqId !== route.hqId || userChanged) {
+        const mappedDealers = dealers.filter((d) => d.routeId === route.id);
+        for (const dlr of mappedDealers) {
+          ops.push((batch) => {
+            batch.update(doc(db, 'dealers', dlr.id), {
+              routeName: nextName,
+              hqId: nextHqId,
+              hqName: nextHqName,
+              ownerId: nextUserId,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+
+      await commitBatchedUpdates(ops);
+      await recordAdminAuditLog({
+        entityType: 'route',
+        entityId: route.id,
+        entityName: nextName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`Updated route ${nextName}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminUpdateUserRole = async (targetUser: UserProfile, role: UserRole) => {
+    if (!isAdmin || normalizeUserRole(targetUser.role) === normalizeUserRole(role)) return;
+    const path = `users/${targetUser.uid}`;
+    const nextIsField = isFieldRole({ role });
+    const clearsHq = !nextIsField && (Boolean(targetUser.hqId) || Boolean(targetUser.hqName));
+    const validatedMgr = resolveValidatedManager(
+      targetUser.uid,
+      role,
+      targetUser.managerId ?? '',
+      allUsers
+    );
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(targetUser.uid, validatedMgr.managerId, allUsers)
+      : [];
+
+    const diff = buildFieldChangeEntries([
+      { label: 'Role', before: roleLabel(targetUser.role), after: roleLabel(role) },
+      ...(clearsHq
+        ? [{ label: 'HQ', before: targetUser.hqName || targetUser.hqId, after: '' }]
+        : []),
+      ...(validatedMgr.managerId !== (targetUser.managerId ?? '')
+        ? [
+            {
+              label: 'Reports To',
+              before: targetUser.managerName || 'None',
+              after: validatedMgr.managerName || 'None',
+            },
+          ]
+        : []),
+    ]);
+
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.update(doc(db, 'users', targetUser.uid), {
+            role,
+            ...(nextIsField ? {} : { hqId: '', hqName: '' }),
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            updatedAt: serverTimestamp(),
+          });
+        },
+      ];
+
+      const matchingInvite = userInvites.find(
+        (inv) => normalizeEmail(inv.email) === normalizeEmail(targetUser.email)
+      );
+      if (matchingInvite) {
+        ops.push((batch) => {
+          batch.update(doc(db, 'userInvites', matchingInvite.id), {
+            role,
+            ...(nextIsField ? {} : { hqId: '', hqName: '' }),
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+
+      const projectedUsers = allUsers.map((u) =>
+        u.uid === targetUser.uid
+          ? {
+              ...u,
+              role,
+              hqId: nextIsField ? u.hqId : '',
+              hqName: nextIsField ? u.hqName : '',
+              managerId: validatedMgr.managerId,
+              managerName: validatedMgr.managerName,
+              supervisorIds: nextSupervisorIds,
+            }
+          : u
+      );
+      appendHierarchyCascadeOps(ops, projectedUsers, new Set([targetUser.uid]));
+
+      await commitBatchedUpdates(ops);
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: targetUser.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        `${targetUser.displayName} updated to ${formatRoleLabel(role)}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminUpdateUserManager = async (
+    targetUser: UserProfile,
+    managerId: string
+  ) => {
+    if (!isAdmin || !isFieldRole(targetUser)) return;
+    const validatedMgr = resolveValidatedManager(
+      targetUser.uid,
+      targetUser.role,
+      managerId,
+      allUsers
+    );
+    if (validatedMgr.managerId === (targetUser.managerId ?? '')) return;
+
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(targetUser.uid, validatedMgr.managerId, allUsers)
+      : [];
+    const path = `users/${targetUser.uid}`;
+    const diff = buildFieldChangeEntries([
+      {
+        label: 'Reports To',
+        before: targetUser.managerName || 'None',
+        after: validatedMgr.managerName || 'None',
+      },
+    ]);
+
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.update(doc(db, 'users', targetUser.uid), {
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            updatedAt: serverTimestamp(),
+          });
+        },
+      ];
+
+      const matchingInvite = userInvites.find(
+        (inv) => normalizeEmail(inv.email) === normalizeEmail(targetUser.email)
+      );
+      if (matchingInvite) {
+        ops.push((batch) => {
+          batch.update(doc(db, 'userInvites', matchingInvite.id), {
+            managerId: validatedMgr.managerId,
+            managerName: validatedMgr.managerName,
+            supervisorIds: nextSupervisorIds,
+            updatedAt: serverTimestamp(),
+          });
+        });
+      }
+
+      const projectedUsers = allUsers.map((u) =>
+        u.uid === targetUser.uid
+          ? {
+              ...u,
+              managerId: validatedMgr.managerId,
+              managerName: validatedMgr.managerName,
+              supervisorIds: nextSupervisorIds,
+            }
+          : u
+      );
+      appendHierarchyCascadeOps(ops, projectedUsers, new Set([targetUser.uid]));
+
+      await commitBatchedUpdates(ops);
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: targetUser.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        validatedMgr.managerName
+          ? `${targetUser.displayName} now reports to ${validatedMgr.managerName}.`
+          : `Cleared reporting manager for ${targetUser.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleUpdateDailyVisitGoal = async (nextGoal: number) => {
+    if (!isAdmin || !authUser) return;
+    const clamped = Math.max(
+      DAILY_VISIT_GOAL_LIMITS.min,
+      Math.min(DAILY_VISIT_GOAL_LIMITS.max, Math.round(nextGoal))
+    );
+    const prevGoal = dailyVisitGoal;
+    const path = 'settings/workspace';
+    try {
+      const ref = doc(db, 'settings', 'workspace');
+      if (hasSettingsDoc) {
+        await updateDoc(ref, {
+          dailyVisitGoal: clamped,
+          updatedBy: authUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          dailyVisitGoal: clamped,
+          updatedBy: authUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      const diff = buildFieldChangeEntries([
+        {
+          label: 'Daily Visit Goal',
+          before: `${prevGoal} visits/day`,
+          after: `${clamped} visits/day`,
+        },
+      ]);
+      if (diff.changes.length > 0) {
+        await recordAdminAuditLog({
+          entityType: 'settings',
+          entityId: 'workspace',
+          entityName: 'Daily Visit Goal',
+          action: 'update',
+          summary: diff.summary,
+          changes: diff.changes,
+        });
+      }
+      setToastMessage(`Daily visit goal set to ${clamped} visits per day.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  };
+
+  const latestEodContextRef = useRef({
+    authUser,
+    isAdmin,
+    allUsers,
+    mergedHqs,
+    routes,
+    products,
+    dealers,
+    visits,
+    followUps,
+    linkedSheet,
+    hasSettingsDoc,
+    dailyVisitGoal,
+    eodSyncConfig,
+  });
+  latestEodContextRef.current = {
+    authUser,
+    isAdmin,
+    allUsers,
+    mergedHqs,
+    routes,
+    products,
+    dealers,
+    visits,
+    followUps,
+    linkedSheet,
+    hasSettingsDoc,
+    dailyVisitGoal,
+    eodSyncConfig,
+  };
+
+  const persistWorkspaceEodFields = useCallback(
+    async (fields: Record<string, unknown>) => {
+      const ctx = latestEodContextRef.current;
+      if (!ctx.isAdmin || !ctx.authUser) return;
+      const ref = doc(db, 'settings', 'workspace');
+      const path = 'settings/workspace';
+      try {
+        if (ctx.hasSettingsDoc) {
+          await updateDoc(ref, {
+            ...fields,
+            updatedBy: ctx.authUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(ref, {
+            dailyVisitGoal: ctx.dailyVisitGoal,
+            ...fields,
+            updatedBy: ctx.authUser.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      }
+    },
+    []
+  );
+
+  const handleSaveEodSyncConfig = async (next: {
+    enabled: boolean;
+    time: string;
+    target: EodSyncTarget;
+  }) => {
+    if (!isAdmin || !authUser) return;
+    const sanitized = sanitizeEodAutoSyncConfig({
+      ...eodSyncConfig,
+      enabled: next.enabled,
+      time: next.time,
+      target: next.target,
+    });
+    const prev = eodSyncConfig;
+    await persistWorkspaceEodFields({
+      eodAutoSyncEnabled: sanitized.enabled,
+      eodAutoSyncTime: sanitized.time,
+      eodAutoSyncTarget: sanitized.target,
+    });
+    const diff = buildFieldChangeEntries([
+      {
+        label: 'Status',
+        before: prev.enabled ? 'Enabled' : 'Paused',
+        after: sanitized.enabled ? 'Enabled' : 'Paused',
+      },
+      {
+        label: 'EOD Time',
+        before: prev.time,
+        after: sanitized.time,
+      },
+      {
+        label: 'Destination',
+        before: formatEodTargetLabel(prev.target),
+        after: formatEodTargetLabel(sanitized.target),
+      },
+    ]);
+    if (diff.changes.length > 0) {
+      await recordAdminAuditLog({
+        entityType: 'settings',
+        entityId: 'workspace',
+        entityName: 'End-of-Day Auto-Sync',
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+    }
+    setToastMessage(
+      sanitized.enabled
+        ? `End-of-day auto-sync scheduled for ${sanitized.time} (${formatEodTargetLabel(sanitized.target)}).`
+        : 'End-of-day auto-sync paused.'
+    );
+  };
+
+  const handleSaveMonthlyArchivePolicy = async (enabled: boolean) => {
+    if (!isAdmin || !authUser) return;
+    const prevEnabled = monthlyArchiveConfig.enabled;
+    await persistWorkspaceEodFields({
+      monthlyArchiveEnabled: enabled,
+    });
+    if (prevEnabled !== enabled) {
+      await recordAdminAuditLog({
+        entityType: 'settings',
+        entityId: 'workspace',
+        entityName: 'Month-End Archive Policy',
+        action: 'update',
+        summary: `Active-month free-tier archive policy: ${prevEnabled ? 'Enabled' : 'Manual only'} → ${enabled ? 'Enabled' : 'Manual only'}`,
+        changes: [
+          `Policy: ${prevEnabled ? 'Enabled' : 'Manual only'} → ${enabled ? 'Enabled' : 'Manual only'}`,
+        ],
+      });
+    }
+    setToastMessage(
+      enabled
+        ? 'Free-tier month-end archive policy enabled. Prior months will be flagged for Google Sheets archival.'
+        : 'Month-end archive reminder paused (manual archival remains available).'
+    );
+  };
+
+  const handleArchivePriorMonthsToSheets = async (options: {
+    includeExcelBackup: boolean;
+  }) => {
+    if (!isAdmin || !authUser || monthlyArchiving) return;
+    const analysis = analyzeMonthlyArchiveCandidates({
+      visits,
+      followUps,
+      activeDateIso: todayIso,
+    });
+    if (analysis.totalArchivableDocs === 0) {
+      setToastMessage(
+        `Firestore already contains only ${analysis.activeMonthLabel} records — nothing to archive.`
+      );
+      return;
+    }
+    if (!linkedSheet) {
+      throw new Error(
+        'Link or create a Google Sheet first so prior-month records can be archived safely.'
+      );
+    }
+    const token = getWorkspaceAccessToken();
+    if (!token) {
+      throw new Error(
+        'Authorize Google Sheets for this session first before archiving prior months.'
+      );
+    }
+
+    const archiveTabs = buildMonthlyArchiveSheetTabs({
+      visits: analysis.archivableVisits,
+      followUps: analysis.archivableFollowUps,
+      users: allUsers,
+      hqs: mergedHqs,
+      dealers,
+      products,
+    });
+
+    setMonthlyArchiving(true);
+    try {
+      const now = new Date();
+      const timestamp = formatEodTimestamp(now);
+
+      // Step 1: Append & deduplicate prior-month rows into Google Sheets archive tabs FIRST
+      const archiveResult = await appendArchiveTabsToSpreadsheet(
+        linkedSheet.spreadsheetId,
+        archiveTabs,
+        token
+      );
+
+      // Step 2: Optional offline Excel (.xlsx) backup of archived months
+      let excelBackupName = '';
+      if (options.includeExcelBackup) {
+        const dl = downloadMonthlyArchiveExcelWorkbook({
+          archiveTabs,
+          analysis,
+          companyName: COMPANY_PROFILE.name,
+          generatedTimestamp: timestamp,
+        });
+        excelBackupName = dl.filename;
+      }
+
+      // Update connected sheet metadata & last synced time
+      const shortTime = now.toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setLinkedSheet(archiveResult.meta);
+      setLastSyncedAt(shortTime);
+      try {
+        window.localStorage.setItem(
+          `fieldline_linked_sheet_${authUser.uid}`,
+          JSON.stringify({ info: archiveResult.meta, lastSyncedAt: shortTime })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+
+      // Step 3: ONLY AFTER Google Sheets write succeeded, remove archived prior-month docs from Firestore
+      const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        ...analysis.archivableFollowUps.map(
+          (fu) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.delete(doc(db, 'followUps', fu.id));
+          }
+        ),
+        ...analysis.archivableVisits.map(
+          (v) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.delete(doc(db, 'visits', v.id));
+          }
+        ),
+      ];
+      await commitBatchedUpdates(deleteOps);
+
+      const archivedVisitIds = new Set(analysis.archivableVisits.map((v) => v.id));
+      if (selectedVisitId && archivedVisitIds.has(selectedVisitId)) {
+        setSelectedVisitId(null);
+      }
+      if (completingVisitId && archivedVisitIds.has(completingVisitId)) {
+        setCompletingVisitId(null);
+      }
+
+      const monthSpan =
+        analysis.monthsBreakdown.length === 1
+          ? analysis.monthsBreakdown[0].label
+          : `${analysis.monthsBreakdown[analysis.monthsBreakdown.length - 1]?.label ?? ''}–${analysis.monthsBreakdown[0]?.label ?? ''}`;
+      const summaryText = `Archived ${analysis.archivableVisits.length} visits, ${analysis.archivableOrderItemCount} order lines, ${analysis.archivableFollowUps.length} follow-ups (${monthSpan}) to "${archiveResult.meta.title}" (~${analysis.estimatedKbReclaimed} KB freed)`.slice(
+        0,
+        200
+      );
+
+      await persistWorkspaceEodFields({
+        monthlyArchiveLastMonth: analysis.latestPriorMonthKey,
+        monthlyArchiveLastAt: timestamp,
+        monthlyArchiveLastSummary: summaryText,
+      });
+
+      await recordAdminAuditLog({
+        entityType: 'settings',
+        entityId: 'workspace',
+        entityName: 'Month-End Archive to Google Sheets',
+        action: 'update',
+        summary: summaryText,
+        changes: [
+          `Months archived: ${analysis.monthsBreakdown.map((m) => formatMonthLabel(m.monthKey)).join(', ')}`,
+          `Tabs updated: ${archiveResult.tabsUpdated.join(', ')} (+${archiveResult.appendedRows} appended, ${archiveResult.updatedRows} updated)`,
+          `Firestore freed: ${analysis.archivableVisits.length} visits & ${analysis.archivableFollowUps.length} completed follow-ups (~${analysis.estimatedKbReclaimed} KB)`,
+          ...(excelBackupName ? [`Excel backup: ${excelBackupName}`] : []),
+        ],
+      });
+
+      setToastMessage(
+        `Archived ${analysis.totalArchivableDocs} prior-month records to Google Sheets and freed ~${analysis.estimatedKbReclaimed} KB in Firestore.`
+      );
+    } finally {
+      setMonthlyArchiving(false);
+    }
+  };
+
+  const handleDownloadExcelNow = () => {
+    if (!isAdmin) return;
+    const now = new Date();
+    const result = downloadWorkspaceExcelWorkbook({
+      snapshot: {
+        isAdmin: true,
+        users: allUsers,
+        hqs: mergedHqs,
+        routes,
+        products,
+        dealers,
+        visits,
+        followUps,
+      },
+      companyName: COMPANY_PROFILE.name,
+      companyAddress: COMPANY_PROFILE.address,
+      generatedDateIso: formatLocalIsoDateFromDate(now),
+      generatedTimestamp: formatEodTimestamp(now),
+      mode: 'manual',
+    });
+    setToastMessage(
+      `Downloaded ${result.filename} (${result.totalRows} records across ${result.tabCount} tabs).`
+    );
+  };
+
+  const executeEodSync = useCallback(
+    async (mode: 'auto' | 'manual') => {
+      const ctx = latestEodContextRef.current;
+      if (!ctx.isAdmin || !ctx.authUser) return;
+      if (eodSyncInFlightRef.current) return;
+
+      const now = new Date();
+      const today = formatLocalIsoDateFromDate(now);
+      const timestamp = formatEodTimestamp(now);
+      const token = getWorkspaceAccessToken();
+      const evaluation = evaluateEodSyncState(
+        ctx.eodSyncConfig,
+        now,
+        Boolean(ctx.linkedSheet),
+        Boolean(token)
+      );
+
+      if (mode === 'auto' && !evaluation.isDueNow) {
+        return;
+      }
+
+      const snapshot = {
+        isAdmin: true,
+        users: ctx.allUsers,
+        hqs: ctx.mergedHqs,
+        routes: ctx.routes,
+        products: ctx.products,
+        dealers: ctx.dealers,
+        visits: ctx.visits,
+        followUps: ctx.followUps,
+      };
+
+      const wantExcel = evaluation.includesExcel;
+      const wantSheets = evaluation.includesSheets;
+
+      // Guard auto-mode when only Sheets is selected and no Sheet/token is ready yet
+      if (mode === 'auto' && !wantExcel && wantSheets) {
+        if (!ctx.linkedSheet) return;
+        if (!token) {
+          if (eodSheetsPromptedDateRef.current !== today) {
+            eodSheetsPromptedDateRef.current = today;
+            setToastMessage(
+              'End-of-day Google Sheets sync is due. Open Admin Console → Excel & Sheets to authorize.'
+            );
+          }
+          return;
+        }
+      }
+
+      if (mode === 'manual' && !wantExcel && wantSheets) {
+        if (!ctx.linkedSheet) {
+          setToastMessage(
+            'Link or create a Google Sheet first, or switch destination to Excel (.xlsx).'
+          );
+          return;
+        }
+        if (!token) {
+          setToastMessage(
+            'Authorize Google Sheets for this session first to run a cloud EOD sync.'
+          );
+          return;
+        }
+      }
+
+      eodSyncInFlightRef.current = true;
+      setEodSyncRunning(true);
+      try {
+        const completedParts: string[] = [];
+        let excelDidRun = false;
+        let sheetsDidRun = false;
+        let sheetsPendingAuth = false;
+
+        if (
+          wantExcel &&
+          (mode === 'manual' || eodExcelDownloadedDateRef.current !== today)
+        ) {
+          const excelResult = downloadWorkspaceExcelWorkbook({
+            snapshot,
+            companyName: COMPANY_PROFILE.name,
+            companyAddress: COMPANY_PROFILE.address,
+            generatedDateIso: today,
+            generatedTimestamp: timestamp,
+            mode: 'eod',
+          });
+          eodExcelDownloadedDateRef.current = today;
+          excelDidRun = true;
+          completedParts.push(
+            `Excel (${excelResult.totalRows} rows · ${excelResult.filename})`
+          );
+        } else if (wantExcel && eodExcelDownloadedDateRef.current === today) {
+          excelDidRun = true;
+        }
+
+        if (wantSheets) {
+          if (ctx.linkedSheet && token) {
+            const tabs = serializeWorkspaceToSheetTabs(snapshot);
+            const totalRows = tabs.reduce(
+              (sum, t) => sum + Math.max(0, t.rows.length - 1),
+              0
+            );
+            const updatedSheet = await pushTabsToSpreadsheet(
+              ctx.linkedSheet.spreadsheetId,
+              tabs,
+              token
+            );
+            const shortTime = now.toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+            setLinkedSheet(updatedSheet);
+            setLastSyncedAt(shortTime);
+            try {
+              window.localStorage.setItem(
+                `fieldline_linked_sheet_${ctx.authUser.uid}`,
+                JSON.stringify({ info: updatedSheet, lastSyncedAt: shortTime })
+              );
+            } catch {
+              // Ignore storage quota errors
+            }
+            sheetsDidRun = true;
+            completedParts.push(`Google Sheets (${totalRows} rows)`);
+          } else if (ctx.linkedSheet && !token) {
+            sheetsPendingAuth = true;
+          }
+        }
+
+        if (sheetsPendingAuth && mode === 'auto') {
+          if (excelDidRun && eodSheetsPromptedDateRef.current !== today) {
+            eodSheetsPromptedDateRef.current = today;
+            setToastMessage(
+              'End-of-day Excel workbook downloaded. Authorize Google Sheets in Excel & Sheets to finish cloud sync.'
+            );
+          }
+          return;
+        }
+
+        if (excelDidRun || sheetsDidRun) {
+          const summaryParts =
+            completedParts.length > 0
+              ? completedParts
+              : ['Excel backup completed'];
+          if (wantSheets && !ctx.linkedSheet) {
+            summaryParts.push('Google Sheet not linked');
+          } else if (sheetsPendingAuth && mode === 'manual') {
+            summaryParts.push('Google Sheet skipped (not authorized)');
+          }
+          const summaryText = summaryParts.join(' + ').slice(0, 200);
+          await persistWorkspaceEodFields({
+            eodLastSyncedDate: today,
+            eodLastSyncedAt: timestamp,
+            eodLastSyncSummary: summaryText,
+          });
+          setToastMessage(`End-of-day sync complete: ${summaryText}`);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'End-of-day auto-sync failed.';
+        setToastMessage(`End-of-day sync error: ${msg}`);
+      } finally {
+        eodSyncInFlightRef.current = false;
+        setEodSyncRunning(false);
+      }
+    },
+    [persistWorkspaceEodFields]
+  );
+
+  // Background End-of-Day Auto-Sync Scheduler (Admin sessions only)
+  useEffect(() => {
+    if (!isAdmin || !bootstrapReady || !eodSyncConfig.enabled) return;
+
+    const checkAndRun = () => {
+      setEodClockTick(Date.now());
+      const now = new Date();
+      const today = formatLocalIsoDateFromDate(now);
+      const token = Boolean(getWorkspaceAccessToken());
+      const evalState = evaluateEodSyncState(
+        latestEodContextRef.current.eodSyncConfig,
+        now,
+        Boolean(latestEodContextRef.current.linkedSheet),
+        token
+      );
+      if (!evalState.isDueNow) return;
+      const needsExcel =
+        evalState.includesExcel && eodExcelDownloadedDateRef.current !== today;
+      const canPushSheets = evalState.canRunSheetsNow;
+      if (needsExcel || canPushSheets) {
+        void executeEodSync('auto');
+      }
+    };
+
+    checkAndRun();
+    const intervalId = window.setInterval(checkAndRun, 30_000);
+    return () => window.clearInterval(intervalId);
+  }, [
+    isAdmin,
+    bootstrapReady,
+    eodSyncConfig.enabled,
+    eodSyncConfig.time,
+    eodSyncConfig.target,
+    eodSyncConfig.lastSyncedDate,
+    hasSheetsToken,
+    linkedSheet?.spreadsheetId,
+    executeEodSync,
+  ]);
+
+  const eodNeedsSheetsAuth = useMemo(() => {
+    if (!isAdmin) return false;
+    return evaluateEodSyncState(
+      eodSyncConfig,
+      new Date(eodClockTick),
+      Boolean(linkedSheet),
+      hasSheetsToken
+    ).needsSheetsAuthForToday;
+  }, [isAdmin, eodSyncConfig, eodClockTick, linkedSheet, hasSheetsToken]);
+
+  const handleAdminClearAllWorkspaceData = async () => {
+    if (!isAdmin || !authUser) return;
+    const totalCount =
+      hqs.length + routes.length + dealers.length + visits.length + followUps.length;
+    if (totalCount === 0) {
+      setToastMessage('Workspace is already empty.');
+      return;
+    }
+
+    const countsSummary = `${hqs.length} HQs, ${routes.length} routes, ${dealers.length} dealers, ${visits.length} visits, ${followUps.length} follow-ups`;
+    setResettingWorkspace(true);
+    try {
+      const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        ...followUps.map((f) => (batch: ReturnType<typeof writeBatch>) => {
+          batch.delete(doc(db, 'followUps', f.id));
+        }),
+        ...visits.map((v) => (batch: ReturnType<typeof writeBatch>) => {
+          batch.delete(doc(db, 'visits', v.id));
+        }),
+        ...dealers.map((d) => (batch: ReturnType<typeof writeBatch>) => {
+          batch.delete(doc(db, 'dealers', d.id));
+        }),
+        ...routes.map((r) => (batch: ReturnType<typeof writeBatch>) => {
+          batch.delete(doc(db, 'routes', r.id));
+        }),
+        ...hqs.map((h) => (batch: ReturnType<typeof writeBatch>) => {
+          batch.delete(doc(db, 'hqs', h.id));
+        }),
+      ];
+
+      await commitBatchedUpdates(deleteOps);
+
+      const profileResetOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      for (const u of allUsers) {
+        if (u.hqId || u.hqName || u.assignedRouteIds.length > 0) {
+          profileResetOps.push((batch) => {
+            batch.update(doc(db, 'users', u.uid), {
+              hqId: '',
+              hqName: '',
+              assignedRouteIds: [],
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      for (const inv of userInvites) {
+        if (inv.hqId || inv.hqName) {
+          profileResetOps.push((batch) => {
+            batch.update(doc(db, 'userInvites', inv.id), {
+              hqId: '',
+              hqName: '',
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      if (profileResetOps.length > 0) {
+        await commitBatchedUpdates(profileResetOps);
+      }
+
+      await recordAdminAuditLog({
+        entityType: 'settings',
+        entityId: 'workspace',
+        entityName: 'All Workspace Data',
+        action: 'delete',
+        summary: `Deleted all existing workspace data (${countsSummary})`,
+        changes: [
+          `Removed ${hqs.length} HQs, ${routes.length} routes, ${dealers.length} dealers`,
+          `Removed ${visits.length} visits and ${followUps.length} follow-ups`,
+          'Cleared HQ and route mappings for team profiles',
+        ],
+      });
+
+      setSelectedVisitId(null);
+      setSelectedDealerId(null);
+      setCompletingVisitId(null);
+      setAdminScopeUserId('all');
+      setAssignedSharedHq(null);
+      setConfirmBannerReset(false);
+      setToastMessage('Deleted all pre-existing workspace data. Ready for Indian records (₹ INR).');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, 'workspace-reset');
+    } finally {
+      setResettingWorkspace(false);
+    }
+  };
+
+  const handleAdminUpdateUserHQ = async (targetUser: UserProfile, hqId: string) => {
+    if (!isAdmin || !isSalesperson(targetUser) || targetUser.hqId === hqId) return;
+    const targetHq = hqId ? hqs.find((h) => h.id === hqId) : undefined;
+    if (hqId && !targetHq) return;
+    const nextHqId = targetHq?.id ?? '';
+    const nextHqName = sanitizeText(targetHq?.name ?? '', FIELD_LIMITS.name);
+    const path = `users/${targetUser.uid}`;
+    const diff = buildFieldChangeEntries([
+      { label: 'HQ', before: targetUser.hqName, after: nextHqName },
+    ]);
+    try {
+      await updateDoc(doc(db, 'users', targetUser.uid), {
+        hqId: nextHqId,
+        hqName: nextHqName,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: targetUser.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        targetHq
+          ? `${targetUser.displayName} mapped to ${targetHq.name}.`
+          : `Unassigned HQ for ${targetUser.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminAddUser = async (input: UserInviteFormInput) => {
+    if (!isAdmin || !authUser) return;
+    const email = normalizeEmail(input.email).slice(0, FIELD_LIMITS.inviteEmail);
+    const inviteId = emailToInviteId(email);
+    const nextIsField = isFieldRole({ role: input.role });
+    const targetHq =
+      nextIsField && input.hqId
+        ? hqs.find((h) => h.id === input.hqId)
+        : undefined;
+    const validatedMgr = resolveValidatedManager(
+      undefined,
+      input.role,
+      input.managerId ?? '',
+      allUsers
+    );
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(null, validatedMgr.managerId, allUsers)
+      : [];
+    const safeName = sanitizeText(input.displayName, FIELD_LIMITS.name);
+    const path = `userInvites/${inviteId}`;
+    try {
+      await setDoc(doc(db, 'userInvites', inviteId), {
+        email,
+        displayName: safeName,
+        hqId: nextIsField ? targetHq?.id ?? '' : '',
+        hqName: nextIsField
+          ? sanitizeText(targetHq?.name ?? '', FIELD_LIMITS.name)
+          : '',
+        role: input.role,
+        status: 'active',
+        managerId: validatedMgr.managerId,
+        managerName: validatedMgr.managerName,
+        supervisorIds: nextSupervisorIds,
+        invitedBy: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: inviteId,
+        entityName: safeName,
+        action: 'create',
+        summary: `Added ${safeName} (${email}) as ${roleLabel(input.role)}`,
+        changes: [
+          `Email: ${email}`,
+          `Role: ${roleLabel(input.role)}`,
+          `HQ: ${
+            nextIsField
+              ? targetHq?.name || 'Unassigned'
+              : 'Not applicable (Admin)'
+          }`,
+          ...(validatedMgr.managerName
+            ? [`Reports To: ${validatedMgr.managerName}`]
+            : []),
+        ],
+      });
+      setToastMessage(
+        `Added ${input.displayName.trim()} (${formatRoleBadge(input.role)}).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleAdminToggleUserBlock = async (targetUser: UserProfile) => {
+    if (
+      !isAdmin ||
+      targetUser.uid === authUser?.uid ||
+      targetUser.email.toLowerCase() === ADMIN_EMAIL
+    ) {
+      return;
+    }
+    const prevStatus: UserStatus = isUserBlocked(targetUser) ? 'blocked' : 'active';
+    const nextStatus: UserStatus = prevStatus === 'blocked' ? 'active' : 'blocked';
+    const path = `users/${targetUser.uid}`;
+    try {
+      const matchingInvite = userInvites.find(
+        (inv) => normalizeEmail(inv.email) === normalizeEmail(targetUser.email)
+      );
+      if (matchingInvite) {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'users', targetUser.uid), {
+          status: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'userInvites', matchingInvite.id), {
+          status: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      } else {
+        await updateDoc(doc(db, 'users', targetUser.uid), {
+          status: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: targetUser.displayName,
+        action: nextStatus === 'blocked' ? 'block' : 'unblock',
+        summary: `Status: ${statusLabel(prevStatus)} → ${statusLabel(nextStatus)}`,
+        changes: [`Status: ${statusLabel(prevStatus)} → ${statusLabel(nextStatus)}`],
+      });
+      setToastMessage(
+        nextStatus === 'blocked'
+          ? `Blocked ${targetUser.displayName}. Workspace access revoked.`
+          : `Unblocked ${targetUser.displayName}. Workspace access restored.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminUpdateInviteRole = async (invite: UserInvite, role: UserRole) => {
+    if (!isAdmin || normalizeUserRole(invite.role) === normalizeUserRole(role)) return;
+    const path = `userInvites/${invite.id}`;
+    const nextIsField = isFieldRole({ role });
+    const clearsHq = !nextIsField && (Boolean(invite.hqId) || Boolean(invite.hqName));
+    const validatedMgr = resolveValidatedManager(
+      undefined,
+      role,
+      invite.managerId ?? '',
+      allUsers
+    );
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(null, validatedMgr.managerId, allUsers)
+      : [];
+    const diff = buildFieldChangeEntries([
+      { label: 'Role', before: roleLabel(invite.role), after: roleLabel(role) },
+      ...(clearsHq
+        ? [{ label: 'HQ', before: invite.hqName || invite.hqId, after: '' }]
+        : []),
+      ...(validatedMgr.managerId !== (invite.managerId ?? '')
+        ? [
+            {
+              label: 'Reports To',
+              before: invite.managerName || 'None',
+              after: validatedMgr.managerName || 'None',
+            },
+          ]
+        : []),
+    ]);
+    try {
+      await updateDoc(doc(db, 'userInvites', invite.id), {
+        role,
+        ...(nextIsField ? {} : { hqId: '', hqName: '' }),
+        managerId: validatedMgr.managerId,
+        managerName: validatedMgr.managerName,
+        supervisorIds: nextSupervisorIds,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: invite.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`${invite.displayName} updated to ${formatRoleLabel(role)}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminUpdateInviteManager = async (
+    invite: UserInvite,
+    managerId: string
+  ) => {
+    if (!isAdmin || !isFieldRole(invite)) return;
+    const validatedMgr = resolveValidatedManager(
+      undefined,
+      invite.role,
+      managerId,
+      allUsers
+    );
+    if (validatedMgr.managerId === (invite.managerId ?? '')) return;
+
+    const nextSupervisorIds = validatedMgr.managerId
+      ? computeSupervisorIds(null, validatedMgr.managerId, allUsers)
+      : [];
+    const path = `userInvites/${invite.id}`;
+    const diff = buildFieldChangeEntries([
+      {
+        label: 'Reports To',
+        before: invite.managerName || 'None',
+        after: validatedMgr.managerName || 'None',
+      },
+    ]);
+    try {
+      await updateDoc(doc(db, 'userInvites', invite.id), {
+        managerId: validatedMgr.managerId,
+        managerName: validatedMgr.managerName,
+        supervisorIds: nextSupervisorIds,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: invite.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        validatedMgr.managerName
+          ? `${invite.displayName} (invited) now reports to ${validatedMgr.managerName}.`
+          : `Cleared reporting manager for ${invite.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminUpdateInviteHQ = async (invite: UserInvite, hqId: string) => {
+    if (!isAdmin || !isSalesperson(invite) || invite.hqId === hqId) return;
+    const targetHq = hqId ? hqs.find((h) => h.id === hqId) : undefined;
+    if (hqId && !targetHq) return;
+    const path = `userInvites/${invite.id}`;
+    const diff = buildFieldChangeEntries([
+      { label: 'HQ', before: invite.hqName, after: targetHq?.name ?? '' },
+    ]);
+    try {
+      await updateDoc(doc(db, 'userInvites', invite.id), {
+        hqId: targetHq?.id ?? '',
+        hqName: sanitizeText(targetHq?.name ?? '', FIELD_LIMITS.name),
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: invite.displayName,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        targetHq
+          ? `${invite.displayName} mapped to ${targetHq.name}.`
+          : `Unassigned HQ for ${invite.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminToggleInviteBlock = async (invite: UserInvite) => {
+    if (!isAdmin) return;
+    const prevStatus: UserStatus = isUserBlocked(invite) ? 'blocked' : 'active';
+    const nextStatus: UserStatus = prevStatus === 'blocked' ? 'active' : 'blocked';
+    const path = `userInvites/${invite.id}`;
+    try {
+      await updateDoc(doc(db, 'userInvites', invite.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: invite.displayName,
+        action: nextStatus === 'blocked' ? 'block' : 'unblock',
+        summary: `Status: ${statusLabel(prevStatus)} → ${statusLabel(nextStatus)}`,
+        changes: [`Status: ${statusLabel(prevStatus)} → ${statusLabel(nextStatus)}`],
+      });
+      setToastMessage(
+        nextStatus === 'blocked'
+          ? `Blocked ${invite.displayName} (${invite.email}).`
+          : `Unblocked ${invite.displayName} (${invite.email}).`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminDeleteInvite = async (invite: UserInvite) => {
+    if (!isAdmin) return;
+    const path = `userInvites/${invite.id}`;
+    try {
+      await deleteDoc(doc(db, 'userInvites', invite.id));
+      await recordAdminAuditLog({
+        entityType: 'invite',
+        entityId: invite.id,
+        entityName: invite.displayName,
+        action: 'delete',
+        summary: `Removed invite for ${invite.email}`,
+        changes: [`Removed pending invite (${invite.email})`],
+      });
+      setToastMessage(`Removed pre-registered user ${invite.displayName}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleAdminDeleteUser = async (targetUser: UserProfile) => {
+    if (
+      !isAdmin ||
+      targetUser.uid === authUser?.uid ||
+      targetUser.email.toLowerCase() === ADMIN_EMAIL
+    ) {
+      return;
+    }
+    const path = `users/${targetUser.uid}`;
+    try {
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [
+        (batch) => {
+          batch.delete(doc(db, 'users', targetUser.uid));
+        },
+      ];
+      const matchingInvite = userInvites.find(
+        (inv) => normalizeEmail(inv.email) === normalizeEmail(targetUser.email)
+      );
+      if (matchingInvite) {
+        ops.push((batch) => {
+          batch.delete(doc(db, 'userInvites', matchingInvite.id));
+        });
+      }
+
+      const remainingUsers = allUsers.filter((u) => u.uid !== targetUser.uid);
+      appendHierarchyCascadeOps(ops, remainingUsers, new Set([targetUser.uid]));
+
+      await commitBatchedUpdates(ops);
+      if (adminScopeUserId === targetUser.uid) {
+        setAdminScopeUserId('all');
+      }
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: targetUser.uid,
+        entityName: targetUser.displayName,
+        action: 'delete',
+        summary: `Removed user profile (${targetUser.email})`,
+        changes: [`Removed user (${targetUser.email})`],
+      });
+      setToastMessage(`Removed ${targetUser.displayName} from workspace.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleAdminReassignRoute = async (route: Route, newUserId: string) => {
+    if (!isAdmin || route.assignedUserId === newUserId) return;
+    const newUser = allUsers.find(
+      (u) => u.uid === newUserId && isSalesperson(u)
+    );
+    if (!newUser) {
+      setToastMessage('Routes can only be assigned to a registered Salesperson.');
+      return;
+    }
+    const oldUser = allUsers.find((u) => u.uid === route.assignedUserId);
+    const path = `routes/${route.id}`;
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'routes', route.id), {
+        assignedUserId: newUser.uid,
+        assignedUserName: sanitizeText(newUser.displayName, FIELD_LIMITS.name),
+        ownerId: newUser.uid,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (oldUser && oldUser.uid !== newUser.uid) {
+        batch.update(doc(db, 'users', oldUser.uid), {
+          assignedRouteIds: oldUser.assignedRouteIds.filter((id) => id !== route.id),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const nextNewUserRoutes = Array.from(
+        new Set([...newUser.assignedRouteIds, route.id])
+      ).slice(0, FIELD_LIMITS.maxAssignedRoutes);
+      batch.update(doc(db, 'users', newUser.uid), {
+        assignedRouteIds: nextNewUserRoutes,
+        updatedAt: serverTimestamp(),
+      });
+
+      const routeDealers = dealers.filter((d) => d.routeId === route.id);
+      for (const dealer of routeDealers) {
+        batch.update(doc(db, 'dealers', dealer.id), {
+          ownerId: newUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      const diff = buildFieldChangeEntries([
+        {
+          label: 'Salesperson',
+          before: route.assignedUserName,
+          after: newUser.displayName,
+        },
+      ]);
+      await recordAdminAuditLog({
+        entityType: 'route',
+        entityId: route.id,
+        entityName: route.name,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(
+        `Assigned ${route.name} (${routeDealers.length} dealers) to ${newUser.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAdminReassignDealerRoute = async (dealer: Dealer, newRouteId: string) => {
+    if (!isAdmin || dealer.routeId === newRouteId) return;
+    const targetRoute = routes.find((r) => r.id === newRouteId);
+    if (!targetRoute) return;
+    const path = `dealers/${dealer.id}`;
+    try {
+      await updateDoc(doc(db, 'dealers', dealer.id), {
+        routeId: targetRoute.id,
+        routeName: sanitizeText(targetRoute.name, FIELD_LIMITS.name),
+        hqId: targetRoute.hqId,
+        hqName: sanitizeText(targetRoute.hqName, FIELD_LIMITS.name),
+        ownerId: targetRoute.assignedUserId || dealer.ownerId,
+        updatedAt: serverTimestamp(),
+      });
+      const diff = buildFieldChangeEntries([
+        { label: 'Route', before: dealer.routeName, after: targetRoute.name },
+        { label: 'HQ', before: dealer.hqName, after: targetRoute.hqName },
+      ]);
+      await recordAdminAuditLog({
+        entityType: 'dealer',
+        entityId: dealer.id,
+        entityName: dealer.name,
+        action: 'update',
+        summary: diff.summary,
+        changes: diff.changes,
+      });
+      setToastMessage(`Moved ${dealer.name} to ${targetRoute.name}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteDealer = async (dealer: Dealer) => {
+    const path = `dealers/${dealer.id}`;
+    try {
+      await deleteDoc(doc(db, 'dealers', dealer.id));
+      if (selectedDealerId === dealer.id) {
+        setSelectedDealerId(null);
+      }
+      if (isAdmin) {
+        await recordAdminAuditLog({
+          entityType: 'dealer',
+          entityId: dealer.id,
+          entityName: dealer.name,
+          action: 'delete',
+          summary: `Removed dealer ${dealer.name} (${dealer.code})`,
+          changes: [`Removed dealer (${dealer.code} · ${dealer.routeName})`],
+        });
+      }
+      setToastMessage(`Removed dealer ${dealer.name}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleCreateHQ = async (input: HQFormInput) => {
+    if (!isAdmin || !authUser) return;
+    const id = makeDocId('hq');
+    const path = `hqs/${id}`;
+    const safeCode = sanitizeText(input.code.toUpperCase(), FIELD_LIMITS.code);
+    const safeName = sanitizeText(input.name, FIELD_LIMITS.name);
+    const safeCity = sanitizeText(input.city, FIELD_LIMITS.city);
+    try {
+      await setDoc(doc(db, 'hqs', id), {
+        code: safeCode,
+        name: safeName,
+        city: safeCity,
+        state: sanitizeText(input.state, FIELD_LIMITS.state),
+        address: sanitizeText(input.address, FIELD_LIMITS.address),
+        ownerId: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'hq',
+        entityId: id,
+        entityName: safeName,
+        action: 'create',
+        summary: `Created HQ ${safeCode} — ${safeName}`,
+        changes: [`Code: ${safeCode}`, `City: ${safeCity}`],
+      });
+      setToastMessage(`Added HQ ${input.name.trim()}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleDeleteHQ = async (hqId: string) => {
+    if (!isAdmin) return;
+    const path = `hqs/${hqId}`;
+    const targetHq = hqs.find((h) => h.id === hqId);
+    try {
+      await deleteDoc(doc(db, 'hqs', hqId));
+      await recordAdminAuditLog({
+        entityType: 'hq',
+        entityId: hqId,
+        entityName: targetHq?.name || hqId,
+        action: 'delete',
+        summary: `Removed HQ ${targetHq?.name || hqId}`,
+        changes: [`Removed headquarters (${targetHq?.code || hqId})`],
+      });
+      setToastMessage('Headquarters removed.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleCreateRoute = async (input: RouteFormInput) => {
+    if (!isAdmin || !authUser) return;
+    const parentHq = mergedHqs.find((h) => h.id === input.hqId);
+    if (!parentHq) return;
+
+    const targetUser = input.assignedUserId
+      ? allUsers.find((u) => u.uid === input.assignedUserId && isSalesperson(u))
+      : undefined;
+    if (!targetUser) {
+      setToastMessage('Routes can only be assigned to a registered Salesperson.');
+      return;
+    }
+
+    const id = makeDocId('rt');
+    const path = `routes/${id}`;
+    const safeCode = sanitizeText(input.code.toUpperCase(), FIELD_LIMITS.code);
+    const safeName = sanitizeText(input.name, FIELD_LIMITS.name);
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'routes', id), {
+        code: safeCode,
+        name: safeName,
+        hqId: parentHq.id,
+        hqName: sanitizeText(parentHq.name, FIELD_LIMITS.name),
+        assignedUserId: targetUser.uid,
+        assignedUserName: sanitizeText(targetUser.displayName, FIELD_LIMITS.name),
+        visitDay: sanitizeText(input.visitDay, FIELD_LIMITS.visitDay),
+        status: input.status,
+        ownerId: targetUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const nextAssigned = Array.from(
+        new Set([...targetUser.assignedRouteIds, id])
+      ).slice(0, FIELD_LIMITS.maxAssignedRoutes);
+      batch.update(doc(db, 'users', targetUser.uid), {
+        assignedRouteIds: nextAssigned,
+        updatedAt: serverTimestamp(),
+      });
+
+      await batch.commit();
+      await recordAdminAuditLog({
+        entityType: 'route',
+        entityId: id,
+        entityName: safeName,
+        action: 'create',
+        summary: `Created route ${safeCode} under ${parentHq.name}`,
+        changes: [
+          `HQ: ${parentHq.name}`,
+          `Salesperson: ${targetUser.displayName}`,
+          `Visit Day: ${input.visitDay}`,
+        ],
+      });
+      setToastMessage(
+        `Route ${input.name.trim()} assigned to ${targetUser.displayName}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleToggleRouteStatus = async (route: Route) => {
+    if (!isAdmin) return;
+    const nextStatus = route.status === 'Active' ? 'Paused' : 'Active';
+    const path = `routes/${route.id}`;
+    try {
+      await updateDoc(doc(db, 'routes', route.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'route',
+        entityId: route.id,
+        entityName: route.name,
+        action: 'update',
+        summary: `Status: ${route.status} → ${nextStatus}`,
+        changes: [`Status: ${route.status} → ${nextStatus}`],
+      });
+      setToastMessage(`Route ${route.name} marked ${nextStatus}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteRoute = async (routeId: string) => {
+    if (!isAdmin || !authUser) return;
+    const targetRoute = routes.find((r) => r.id === routeId);
+    const assignedUser = targetRoute
+      ? allUsers.find((u) => u.uid === targetRoute.assignedUserId)
+      : undefined;
+    const path = `routes/${routeId}`;
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'routes', routeId));
+      if (assignedUser) {
+        const nextAssigned = assignedUser.assignedRouteIds.filter((id) => id !== routeId);
+        batch.update(doc(db, 'users', assignedUser.uid), {
+          assignedRouteIds: nextAssigned,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await recordAdminAuditLog({
+        entityType: 'route',
+        entityId: routeId,
+        entityName: targetRoute?.name || routeId,
+        action: 'delete',
+        summary: `Removed route ${targetRoute?.name || routeId}`,
+        changes: [`Removed route (${targetRoute?.code || routeId})`],
+      });
+      setToastMessage('Route removed.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleCreateVisit = async (input: VisitFormInput) => {
+    if (!authUser) return;
+    const dealer = dealersById.get(input.dealerId);
+    if (!dealer) return;
+
+    const usersPool = isAdmin ? allUsers : accessibleUsers;
+    const candidateOwner = dealer.ownerId || input.assignedOwnerId || authUser.uid;
+    const canAssignToCandidate = canScheduleVisitFor(
+      profile,
+      candidateOwner,
+      usersPool,
+      isAdmin
+    );
+    const ownerUid = canAssignToCandidate ? candidateOwner : authUser.uid;
+    const assigneeProfile = usersPool.find((u) => u.uid === ownerUid);
+    const nowTime = getCurrentTimeHHMM();
+    const visitId = makeDocId('vis');
+    const cleanOrderItems = sanitizeVisitOrderItems(input.orderItems ?? []);
+    const orderSummary = calculateOrderSummary(
+      cleanOrderItems,
+      input.orderValue.trim() ? Number(input.orderValue) : 0,
+      cleanOrderItems.length > 0
+        ? {
+            discountType: input.discountType ?? 'percent',
+            discountPercent: input.discountPercent ?? 0,
+            discountAmount: input.discountAmount ?? 0,
+          }
+        : undefined
+    );
+    const finalOrderValue =
+      cleanOrderItems.length > 0
+        ? orderSummary.grandTotal
+        : input.orderValue.trim()
+          ? Number(input.orderValue)
+          : 0;
+
+    const currentDealerProductIds = sanitizeProductIds(
+      dealer.productIds ?? [],
+      validProductIdSet
+    );
+    const mergedDealerProductIds = mergeDealerProductIds(
+      currentDealerProductIds,
+      input.newlyMappedProductIds ?? [],
+      validProductIdSet
+    );
+    const mappedNewCount = Math.max(
+      0,
+      mergedDealerProductIds.length - currentDealerProductIds.length
+    );
+
+    const path = `visits/${visitId}`;
+    try {
+      const batch = writeBatch(db);
+      const isTelephonic = input.purpose === 'Telephonic Order';
+      batch.set(doc(db, 'visits', visitId), {
+        dealerId: dealer.id,
+        routeId: dealer.routeId,
+        hqId: dealer.hqId,
+        date: input.date,
+        scheduledTime: input.scheduledTime,
+        purpose: input.purpose,
+        status: input.status,
+        checkInTime:
+          input.status === 'In Progress' || input.status === 'Completed' ? nowTime : '',
+        checkOutTime: input.status === 'Completed' ? nowTime : '',
+        orderValue: finalOrderValue,
+        orderItems: cleanOrderItems,
+        discountType: orderSummary.discountType,
+        discountPercent: orderSummary.discountPercent,
+        discountAmount: orderSummary.discountAmount,
+        notes: sanitizeText(input.notes, FIELD_LIMITS.visitNotes),
+        outcome:
+          isTelephonic && input.status === 'Completed'
+            ? 'Telephonic order received'
+            : '',
+        ownerId: ownerUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (
+        mappedNewCount > 0 &&
+        (isAdmin ||
+          dealer.ownerId === authUser.uid ||
+          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
+      ) {
+        batch.update(doc(db, 'dealers', dealer.id), {
+          productIds: mergedDealerProductIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (input.followUpTitle && input.followUpTitle.trim() && input.followUpDueDate) {
+        const fuId = makeDocId('fu');
+        batch.set(doc(db, 'followUps', fuId), {
+          dealerId: dealer.id,
+          visitId,
+          title: sanitizeText(input.followUpTitle, FIELD_LIMITS.followUpTitle),
+          dueDate: input.followUpDueDate,
+          priority: 'Normal',
+          completed: false,
+          completedDate: '',
+          ownerId: ownerUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setVisitModalOpen(false);
+      const assignedNote =
+        ownerUid !== authUser.uid && assigneeProfile
+          ? ` (assigned to ${assigneeProfile.displayName})`
+          : '';
+      const hasOrder = cleanOrderItems.length > 0 || finalOrderValue > 0;
+      if (hasOrder) {
+        setConfirmedOrder({
+          visitId,
+          dealerId: dealer.id,
+          dealerName: dealer.name,
+          dealerCode: dealer.code,
+          dealerPhone: dealer.phone,
+          dealerRouteName: dealer.routeName,
+          date: input.date,
+          purpose: input.purpose,
+          salespersonName:
+            assigneeProfile?.displayName || profile?.displayName || '',
+          orderItems: cleanOrderItems,
+          orderValue: finalOrderValue,
+          discountType: orderSummary.discountType,
+          discountPercent: orderSummary.discountPercent,
+          discountAmount: orderSummary.discountAmount,
+          notes: sanitizeText(input.notes, FIELD_LIMITS.visitNotes),
+        });
+      }
+      setToastMessage(
+        hasOrder
+          ? `${isTelephonic ? 'Telephonic order' : 'Order'} confirmed & saved for ${dealer.name} (${formatCurrencyExact(finalOrderValue)}). Ready to send on WhatsApp.`
+          : mappedNewCount > 0
+            ? `Logged visit for ${dealer.name}${assignedNote} and mapped ${mappedNewCount} new product${mappedNewCount === 1 ? '' : 's'}.`
+            : `Scheduled visit for ${dealer.name}${assignedNote}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleShareMyLocation = async (options?: {
+    source?: LocationCaptureSource;
+    context?: string;
+    silent?: boolean;
+  }) => {
+    if (!authUser) return;
+    const silent = Boolean(options?.silent);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      if (!silent) {
+        setToastMessage('GPS geolocation is not supported on this device or browser.');
+      }
+      return;
+    }
+
+    if (!silent) {
+      setSharingLocation(true);
+    }
+
+    try {
+      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: true,
+          timeout: 12000,
+          maximumAge: 60000,
+        });
+      });
+
+      const lat = Number(position.coords.latitude.toFixed(6));
+      const lng = Number(position.coords.longitude.toFixed(6));
+      if (!hasValidGpsCoords(lat, lng)) {
+        if (!silent) {
+          setToastMessage('Unable to read valid GPS coordinates.');
+        }
+        return;
+      }
+
+      const accuracyMeters = sanitizeLocationAccuracy(position.coords.accuracy);
+      const updatedAtIso = new Date().toISOString().slice(0, LOCATION_LIMITS.updatedAt);
+      const source: LocationCaptureSource = options?.source ?? 'manual';
+      const context = sanitizeText(
+        options?.context ?? 'Manual GPS share',
+        LOCATION_LIMITS.context
+      );
+
+      const path = `users/${authUser.uid}`;
+      try {
+        await updateDoc(doc(db, 'users', authUser.uid), {
+          lastKnownLat: lat,
+          lastKnownLng: lng,
+          lastKnownAccuracyMeters: accuracyMeters,
+          lastKnownUpdatedAt: updatedAtIso,
+          lastKnownSource: source,
+          lastKnownContext: context,
+          updatedAt: serverTimestamp(),
+        });
+        if (!silent) {
+          setToastMessage('Updated your last known GPS location.');
+        }
+      } catch (err) {
+        if (!silent) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
+      }
+    } catch (geoErr) {
+      if (!silent) {
+        const code =
+          typeof geoErr === 'object' && geoErr !== null && 'code' in geoErr
+            ? Number((geoErr as { code: number }).code)
+            : 0;
+        if (code === 1) {
+          setToastMessage(
+            'Location permission denied. Enable browser location access to share GPS.'
+          );
+        } else {
+          setToastMessage('Could not acquire GPS location. Please try again.');
+        }
+      }
+    } finally {
+      if (!silent) {
+        setSharingLocation(false);
+      }
+    }
+  };
+
+  const handleClearMyLocation = async () => {
+    if (!authUser) return;
+    setSharingLocation(true);
+    const path = `users/${authUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        lastKnownLat: null,
+        lastKnownLng: null,
+        lastKnownAccuracyMeters: null,
+        lastKnownUpdatedAt: '',
+        lastKnownSource: '',
+        lastKnownContext: '',
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Cleared your shared GPS location.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setSharingLocation(false);
+    }
+  };
+
+  const handleSetDailyRoute = async (route: Route) => {
+    if (!authUser || !profile) return;
+    if (!canSelectRoute(profile, route, accessibleUsers, isAdmin)) return;
+    setSavingDailyRoute(true);
+    const path = `users/${authUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        dailyRouteDate: todayIso,
+        dailyRouteId: route.id,
+        dailyRouteName: sanitizeText(route.name, FIELD_LIMITS.name),
+        updatedAt: serverTimestamp(),
+      });
+      setDailyRouteModalOpen(false);
+      const assigneeSuffix =
+        route.assignedUserId &&
+        route.assignedUserId !== authUser.uid &&
+        route.assignedUserName
+          ? ` (${route.assignedUserName})`
+          : '';
+      setToastMessage(
+        `Today's route set to ${route.code} — ${route.name}${assigneeSuffix}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setSavingDailyRoute(false);
+    }
+  };
+
+  const handleClearDailyRoute = async () => {
+    if (!authUser) return;
+    setSavingDailyRoute(true);
+    const path = `users/${authUser.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        dailyRouteDate: '',
+        dailyRouteId: '',
+        dailyRouteName: '',
+        updatedAt: serverTimestamp(),
+      });
+      setDailyRouteDismissedDate(todayIso);
+      setDailyRouteModalOpen(false);
+      setToastMessage("Cleared today's route.");
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    } finally {
+      setSavingDailyRoute(false);
+    }
+  };
+
+  const handleCheckIn = async (visitId: string) => {
+    const nowTime = getCurrentTimeHHMM();
+    const targetVisit = visits.find((v) => v.id === visitId);
+    const dealer = targetVisit ? dealersById.get(targetVisit.dealerId) : undefined;
+    const path = `visits/${visitId}`;
+    try {
+      await updateDoc(doc(db, 'visits', visitId), {
+        status: 'In Progress',
+        checkInTime: nowTime,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Checked in to visit.');
+
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.permissions &&
+        typeof navigator.permissions.query === 'function'
+      ) {
+        void navigator.permissions
+          .query({ name: 'geolocation' })
+          .then((status) => {
+            if (status.state === 'granted') {
+              void handleShareMyLocation({
+                source: 'checkin',
+                context: dealer ? `Checked in at ${dealer.name}` : 'Dealer visit check-in',
+                silent: true,
+              });
+            }
+          })
+          .catch(() => {
+            // Ignore permissions API errors on unsupported browsers
+          });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleCompleteVisit = async (payload: {
+    visitId: string;
+    orderValue: number;
+    orderItems: VisitOrderItem[];
+    discountType?: Visit['discountType'];
+    discountPercent?: number;
+    discountAmount?: number;
+    newlyMappedProductIds: string[];
+    outcome: string;
+    notes: string;
+    followUpTitle?: string;
+    followUpDueDate?: string;
+  }) => {
+    if (!authUser) return;
+    const targetVisit = visits.find((v) => v.id === payload.visitId);
+    if (!targetVisit) return;
+    const dealer = dealersById.get(targetVisit.dealerId);
+
+    const nowTime = getCurrentTimeHHMM();
+    const cleanOrderItems = sanitizeVisitOrderItems(payload.orderItems ?? []);
+    const orderSummary = calculateOrderSummary(
+      cleanOrderItems,
+      payload.orderValue,
+      cleanOrderItems.length > 0
+        ? {
+            discountType: payload.discountType ?? 'percent',
+            discountPercent: payload.discountPercent ?? 0,
+            discountAmount: payload.discountAmount ?? 0,
+          }
+        : undefined
+    );
+    const finalOrderValue =
+      cleanOrderItems.length > 0
+        ? orderSummary.grandTotal
+        : payload.orderValue;
+
+    const currentDealerProductIds = dealer
+      ? sanitizeProductIds(dealer.productIds ?? [], validProductIdSet)
+      : [];
+    const mergedDealerProductIds = dealer
+      ? mergeDealerProductIds(
+          currentDealerProductIds,
+          payload.newlyMappedProductIds ?? [],
+          validProductIdSet
+        )
+      : [];
+    const mappedNewCount = dealer
+      ? Math.max(0, mergedDealerProductIds.length - currentDealerProductIds.length)
+      : 0;
+
+    const path = `visits/${payload.visitId}`;
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'visits', payload.visitId), {
+        status: 'Completed',
+        checkInTime: targetVisit.checkInTime || targetVisit.scheduledTime,
+        checkOutTime: nowTime,
+        orderValue: finalOrderValue,
+        orderItems: cleanOrderItems,
+        discountType: orderSummary.discountType,
+        discountPercent: orderSummary.discountPercent,
+        discountAmount: orderSummary.discountAmount,
+        outcome: sanitizeText(payload.outcome || targetVisit.outcome, FIELD_LIMITS.outcome),
+        notes: sanitizeText(payload.notes, FIELD_LIMITS.visitNotes),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (
+        dealer &&
+        mappedNewCount > 0 &&
+        (isAdmin ||
+          dealer.ownerId === authUser.uid ||
+          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
+      ) {
+        batch.update(doc(db, 'dealers', dealer.id), {
+          productIds: mergedDealerProductIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (payload.followUpTitle && payload.followUpDueDate) {
+        const fuId = makeDocId('fu');
+        batch.set(doc(db, 'followUps', fuId), {
+          dealerId: targetVisit.dealerId,
+          visitId: targetVisit.id,
+          title: sanitizeText(payload.followUpTitle, FIELD_LIMITS.followUpTitle),
+          dueDate: payload.followUpDueDate,
+          priority: 'Normal',
+          completed: false,
+          completedDate: '',
+          ownerId: targetVisit.ownerId || authUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setCompletingVisitId(null);
+      const hasOrder = Boolean(
+        dealer && (cleanOrderItems.length > 0 || finalOrderValue > 0)
+      );
+      if (hasOrder && dealer) {
+        const usersPool = isAdmin ? allUsers : accessibleUsers;
+        const ownerProfile = usersPool.find(
+          (u) => u.uid === (targetVisit.ownerId || authUser.uid)
+        );
+        setConfirmedOrder({
+          visitId: targetVisit.id,
+          dealerId: dealer.id,
+          dealerName: dealer.name,
+          dealerCode: dealer.code,
+          dealerPhone: dealer.phone,
+          dealerRouteName: dealer.routeName,
+          date: targetVisit.date,
+          purpose: targetVisit.purpose,
+          salespersonName:
+            ownerProfile?.displayName || profile?.displayName || '',
+          orderItems: cleanOrderItems,
+          orderValue: finalOrderValue,
+          discountType: orderSummary.discountType,
+          discountPercent: orderSummary.discountPercent,
+          discountAmount: orderSummary.discountAmount,
+          notes: sanitizeText(payload.notes, FIELD_LIMITS.visitNotes),
+        });
+      }
+      setToastMessage(
+        hasOrder && dealer
+          ? `Order confirmed & saved for ${dealer.name} (${formatCurrencyExact(finalOrderValue)}). Ready to send on WhatsApp.`
+          : mappedNewCount > 0
+            ? `Visit completed and mapped ${mappedNewCount} new product${mappedNewCount === 1 ? '' : 's'} to ${dealer?.name ?? 'dealer'}.`
+            : 'Visit marked as completed.'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleCancelVisit = async (visitId: string) => {
+    const path = `visits/${visitId}`;
+    try {
+      await updateDoc(doc(db, 'visits', visitId), {
+        status: 'Cancelled',
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Visit cancelled.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleReopenVisit = async (visitId: string) => {
+    const path = `visits/${visitId}`;
+    try {
+      await updateDoc(doc(db, 'visits', visitId), {
+        status: 'Scheduled',
+        checkInTime: '',
+        checkOutTime: '',
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Visit reopened as scheduled.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleUpdateVisitNotes = async (visitId: string, notes: string) => {
+    const path = `visits/${visitId}`;
+    try {
+      await updateDoc(doc(db, 'visits', visitId), {
+        notes: sanitizeText(notes, FIELD_LIMITS.visitNotes),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleUpdateVisitOrder = async (
+    visit: Visit,
+    orderItems: VisitOrderItem[],
+    orderValue: number,
+    newlyMappedProductIds: string[],
+    discount?: {
+      discountType: 'percent' | 'amount';
+      discountPercent: number;
+      discountAmount: number;
+    }
+  ) => {
+    if (!authUser) return;
+    const usersPool = isAdmin ? allUsers : accessibleUsers;
+    if (!canEditVisitOrder(profile, visit, usersPool, isAdmin)) return;
+    const dealer = dealersById.get(visit.dealerId);
+    const cleanOrderItems = sanitizeVisitOrderItems(orderItems);
+    const orderSummary = calculateOrderSummary(
+      cleanOrderItems,
+      Math.max(0, orderValue),
+      cleanOrderItems.length > 0 ? discount : undefined
+    );
+    const finalOrderValue =
+      cleanOrderItems.length > 0
+        ? orderSummary.grandTotal
+        : Math.max(0, orderValue);
+
+    const currentDealerProductIds = dealer
+      ? sanitizeProductIds(dealer.productIds ?? [], validProductIdSet)
+      : [];
+    const mergedDealerProductIds = dealer
+      ? mergeDealerProductIds(
+          currentDealerProductIds,
+          newlyMappedProductIds,
+          validProductIdSet
+        )
+      : [];
+    const mappedNewCount = dealer
+      ? Math.max(0, mergedDealerProductIds.length - currentDealerProductIds.length)
+      : 0;
+
+    const path = `visits/${visit.id}`;
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'visits', visit.id), {
+        orderValue: finalOrderValue,
+        orderItems: cleanOrderItems,
+        discountType: orderSummary.discountType,
+        discountPercent: orderSummary.discountPercent,
+        discountAmount: orderSummary.discountAmount,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (
+        dealer &&
+        mappedNewCount > 0 &&
+        (isAdmin ||
+          dealer.ownerId === authUser.uid ||
+          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
+      ) {
+        batch.update(doc(db, 'dealers', dealer.id), {
+          productIds: mergedDealerProductIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setSelectedVisitAutoEditOrder(false);
+      const hasOrder = Boolean(
+        dealer && (cleanOrderItems.length > 0 || finalOrderValue > 0)
+      );
+      if (hasOrder && dealer) {
+        const ownerProfile = usersPool.find(
+          (u) => u.uid === (visit.ownerId || authUser.uid)
+        );
+        setConfirmedOrder({
+          visitId: visit.id,
+          dealerId: dealer.id,
+          dealerName: dealer.name,
+          dealerCode: dealer.code,
+          dealerPhone: dealer.phone,
+          dealerRouteName: dealer.routeName,
+          date: visit.date,
+          purpose: visit.purpose,
+          salespersonName:
+            ownerProfile?.displayName || profile?.displayName || '',
+          orderItems: cleanOrderItems,
+          orderValue: finalOrderValue,
+          discountType: orderSummary.discountType,
+          discountPercent: orderSummary.discountPercent,
+          discountAmount: orderSummary.discountAmount,
+          notes: visit.notes,
+        });
+      }
+      setToastMessage(
+        hasOrder && dealer
+          ? `Order confirmed & updated for ${dealer.name} (${formatCurrencyExact(finalOrderValue)}). Ready to send on WhatsApp.`
+          : mappedNewCount > 0
+            ? `Saved order and mapped ${mappedNewCount} new product${mappedNewCount === 1 ? '' : 's'} to ${dealer?.name ?? 'dealer'}.`
+            : 'Saved visit product order.'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteVisit = async (visitId: string) => {
+    const path = `visits/${visitId}`;
+    const targetVisit = visits.find((v) => v.id === visitId);
+    const dealer = targetVisit ? dealersById.get(targetVisit.dealerId) : undefined;
+    try {
+      await deleteDoc(doc(db, 'visits', visitId));
+      setSelectedVisitId(null);
+      if (isAdmin) {
+        await recordAdminAuditLog({
+          entityType: 'visit',
+          entityId: visitId,
+          entityName: dealer?.name || visitId,
+          action: 'delete',
+          summary: `Removed visit${targetVisit ? ` on ${targetVisit.date}` : ''}`,
+          changes: [
+            `Removed ${targetVisit?.purpose || 'visit'}${targetVisit ? ` (${targetVisit.date})` : ''}`,
+          ],
+        });
+      }
+      setToastMessage('Visit removed.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const resolveFallbackHq = () => {
+    const validProfileHq =
+      profile?.hqId && mergedHqs.some((h) => h.id === profile.hqId)
+        ? mergedHqs.find((h) => h.id === profile.hqId)
+        : undefined;
+    return {
+      hqId: validProfileHq?.id ?? '',
+      hqName: validProfileHq?.name || 'Unassigned HQ',
+    };
+  };
+
+  const handleCreateDealer = async (input: DealerFormInput) => {
+    if (!authUser || !profile) return;
+    const trimmedRouteId = input.routeId.trim();
+    const route = trimmedRouteId
+      ? routes.find((r) => r.id === trimmedRouteId)
+      : undefined;
+    if (trimmedRouteId && !route) return;
+    if (route && !canSelectRoute(profile, route, accessibleUsers, isAdmin)) {
+      return;
+    }
+
+    const fallbackHq = resolveFallbackHq();
+    const assignedHqId = route ? route.hqId : fallbackHq.hqId;
+    const assignedHqName = route ? route.hqName : fallbackHq.hqName;
+    const resolvedOwnerId =
+      route?.assignedUserId &&
+      (isAdmin || accessibleUidSet.has(route.assignedUserId))
+        ? route.assignedUserId
+        : authUser.uid;
+
+    const id = makeDocId('dlr');
+    const code = generateNextDealerCode(dealers);
+    const gps = parseGpsCoordinatePair(input.latitude ?? '', input.longitude ?? '');
+    const productIds = sanitizeProductIds(input.productIds ?? [], validProductIdSet);
+    const path = `dealers/${id}`;
+    try {
+      await setDoc(doc(db, 'dealers', id), {
+        code,
+        name: sanitizeText(input.name, FIELD_LIMITS.dealerName),
+        contactName: sanitizeText(input.contactName, FIELD_LIMITS.contactName),
+        phone: sanitizeText(input.phone, FIELD_LIMITS.phone),
+        email: sanitizeText(input.email, FIELD_LIMITS.email),
+        city: sanitizeText(input.city, FIELD_LIMITS.city),
+        address: sanitizeText(input.address, FIELD_LIMITS.address),
+        latitude: gps.latitude,
+        longitude: gps.longitude,
+        routeId: route?.id ?? '',
+        routeName: sanitizeText(route?.name ?? 'Unassigned Route', FIELD_LIMITS.name),
+        hqId: assignedHqId,
+        hqName: sanitizeText(assignedHqName, FIELD_LIMITS.name),
+        tier: input.tier,
+        creditStatus: input.creditStatus ?? 'Good',
+        visitCadenceDays: Number(input.visitCadenceDays),
+        productIds,
+        notes: sanitizeText(input.notes, FIELD_LIMITS.notes),
+        ownerId: resolvedOwnerId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setDealerModalOpen(false);
+      setEditingDealer(null);
+      setToastMessage(`Added ${input.name.trim()} (${code}).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleUpdateDealer = async (dealer: Dealer, input: DealerFormInput) => {
+    if (!authUser || !profile) return;
+    const trimmedRouteId = input.routeId.trim();
+    const route = trimmedRouteId
+      ? routes.find((r) => r.id === trimmedRouteId)
+      : undefined;
+    if (trimmedRouteId && !route && trimmedRouteId !== dealer.routeId) return;
+    if (route && !canSelectRoute(profile, route, accessibleUsers, isAdmin)) {
+      return;
+    }
+
+    const fallbackHq = resolveFallbackHq();
+    const nextRouteId = route
+      ? route.id
+      : trimmedRouteId === ''
+        ? ''
+        : dealer.routeId;
+    const nextRouteName = route
+      ? sanitizeText(route.name, FIELD_LIMITS.name)
+      : trimmedRouteId === ''
+        ? 'Unassigned Route'
+        : sanitizeText(dealer.routeName || 'Unassigned Route', FIELD_LIMITS.name);
+    const nextHqId = route
+      ? route.hqId
+      : trimmedRouteId === ''
+        ? fallbackHq.hqId
+        : dealer.hqId;
+    const nextHqName = route
+      ? sanitizeText(route.hqName, FIELD_LIMITS.name)
+      : trimmedRouteId === ''
+        ? sanitizeText(fallbackHq.hqName, FIELD_LIMITS.name)
+        : sanitizeText(dealer.hqName || fallbackHq.hqName, FIELD_LIMITS.name);
+
+    const nextName = sanitizeText(input.name, FIELD_LIMITS.dealerName);
+    const nextContact = sanitizeText(input.contactName, FIELD_LIMITS.contactName);
+    const nextPhone = sanitizeText(input.phone, FIELD_LIMITS.phone);
+    const nextEmail = sanitizeText(input.email, FIELD_LIMITS.email);
+    const nextCity = sanitizeText(input.city, FIELD_LIMITS.city);
+    const nextAddress = sanitizeText(input.address, FIELD_LIMITS.address);
+    const nextNotes = sanitizeText(input.notes, FIELD_LIMITS.notes);
+    const nextCreditStatus = input.creditStatus ?? dealer.creditStatus;
+    const nextCadence = Number(input.visitCadenceDays);
+    const gps = parseGpsCoordinatePair(input.latitude ?? '', input.longitude ?? '');
+    const nextProductIds = sanitizeProductIds(
+      input.productIds ?? dealer.productIds ?? [],
+      validProductIdSet
+    );
+    const prevProductIds = sanitizeProductIds(dealer.productIds ?? [], validProductIdSet);
+    const shouldReassignOwner =
+      Boolean(route?.assignedUserId) &&
+      (isAdmin ||
+        (hasSubordinates && accessibleUidSet.has(route!.assignedUserId))) &&
+      route!.assignedUserId !== dealer.ownerId;
+
+    const path = `dealers/${dealer.id}`;
+    try {
+      await updateDoc(doc(db, 'dealers', dealer.id), {
+        name: nextName,
+        contactName: nextContact,
+        phone: nextPhone,
+        email: nextEmail,
+        city: nextCity,
+        address: nextAddress,
+        latitude: gps.latitude,
+        longitude: gps.longitude,
+        routeId: nextRouteId,
+        routeName: nextRouteName,
+        hqId: nextHqId,
+        hqName: nextHqName,
+        tier: input.tier,
+        creditStatus: nextCreditStatus,
+        visitCadenceDays: nextCadence,
+        productIds: nextProductIds,
+        notes: nextNotes,
+        ...(shouldReassignOwner ? { ownerId: route!.assignedUserId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (isAdmin) {
+        const diff = buildFieldChangeEntries([
+          { label: 'Name', before: dealer.name, after: nextName },
+          { label: 'Contact', before: dealer.contactName, after: nextContact },
+          { label: 'Phone', before: dealer.phone, after: nextPhone },
+          { label: 'City', before: dealer.city, after: nextCity },
+          { label: 'Route', before: dealer.routeName, after: nextRouteName },
+          { label: 'HQ', before: dealer.hqName, after: nextHqName },
+          { label: 'Tier', before: dealer.tier, after: input.tier },
+          { label: 'Credit Status', before: dealer.creditStatus, after: nextCreditStatus },
+          {
+            label: 'Cadence',
+            before: `${dealer.visitCadenceDays}d`,
+            after: `${nextCadence}d`,
+          },
+          {
+            label: 'Products',
+            before: `${prevProductIds.length}`,
+            after: `${nextProductIds.length}`,
+          },
+        ]);
+        if (diff.changes.length > 0) {
+          await recordAdminAuditLog({
+            entityType: 'dealer',
+            entityId: dealer.id,
+            entityName: nextName,
+            action: 'update',
+            summary: diff.summary,
+            changes: diff.changes,
+          });
+        }
+      }
+
+      setDealerModalOpen(false);
+      setEditingDealer(null);
+      setToastMessage(`Updated dealer ${nextName}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleUpdateDealerLocation = async (
+    dealer: Dealer,
+    latitude: number | null,
+    longitude: number | null
+  ) => {
+    const valid = hasValidGpsCoords(latitude, longitude);
+    const path = `dealers/${dealer.id}`;
+    try {
+      await updateDoc(doc(db, 'dealers', dealer.id), {
+        latitude: valid ? latitude : null,
+        longitude: valid ? longitude : null,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage(
+        valid
+          ? `Saved GPS location for ${dealer.name}.`
+          : `Cleared GPS location for ${dealer.name}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleUpdateDealerProducts = async (dealer: Dealer, productIds: string[]) => {
+    if (!authUser) return;
+    const nextProductIds = sanitizeProductIds(productIds, validProductIdSet);
+    const prevProductIds = sanitizeProductIds(dealer.productIds ?? [], validProductIdSet);
+    const path = `dealers/${dealer.id}`;
+    try {
+      await updateDoc(doc(db, 'dealers', dealer.id), {
+        productIds: nextProductIds,
+        updatedAt: serverTimestamp(),
+      });
+      if (isAdmin && prevProductIds.join(',') !== nextProductIds.join(',')) {
+        await recordAdminAuditLog({
+          entityType: 'dealer',
+          entityId: dealer.id,
+          entityName: dealer.name,
+          action: 'update',
+          summary: `Mapped ${nextProductIds.length} product${nextProductIds.length === 1 ? '' : 's'} to ${dealer.name}`,
+          changes: [`Products: ${prevProductIds.length} → ${nextProductIds.length}`],
+        });
+      }
+      setToastMessage(
+        `Saved ${nextProductIds.length} product${nextProductIds.length === 1 ? '' : 's'} for ${dealer.name}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const openNewProductModal = () => {
+    setEditingProduct(null);
+    setProductModalOpen(true);
+  };
+
+  const openEditProductModal = (product: Product) => {
+    setEditingProduct(product);
+    setProductModalOpen(true);
+  };
+
+  const handleCreateProduct = async (input: ProductFormInput) => {
+    if (!authUser || !isAdmin) return;
+    const id = makeDocId('prd');
+    const code = sanitizeText(input.code, PRODUCT_LIMITS.codeMax).toUpperCase();
+    const name = sanitizeText(input.name, PRODUCT_LIMITS.nameMax);
+    const packSize = sanitizeText(input.packSize, PRODUCT_LIMITS.packSizeMax);
+    const notes = sanitizeText(input.notes, PRODUCT_LIMITS.notesMax);
+    const rawMrp = input.mrp.trim() === '' ? 0 : Number(input.mrp);
+    const mrp = Number.isFinite(rawMrp)
+      ? Math.max(0, Math.min(PRODUCT_LIMITS.maxMrp, Math.round(rawMrp * 100) / 100))
+      : 0;
+    const { tradePrice, gstPercent, tradePriceWithTax } = sanitizeProductPricing(
+      input.tradePrice,
+      input.gstPercent
+    );
+    const path = `products/${id}`;
+    try {
+      await setDoc(doc(db, 'products', id), {
+        code,
+        name,
+        category: input.category,
+        packSize,
+        mrp,
+        tradePrice,
+        gstPercent,
+        tradePriceWithTax,
+        status: input.status,
+        notes,
+        ownerId: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await recordAdminAuditLog({
+        entityType: 'product',
+        entityId: id,
+        entityName: name,
+        action: 'create',
+        summary: `Added product ${name} (${code})`,
+        changes: [
+          `Code: ${code}`,
+          `Category: ${input.category}`,
+          `MRP: ₹${mrp}`,
+          `Trade Price: ₹${tradePrice}`,
+          `GST: ${gstPercent}%`,
+          `Trade Price w/ Tax: ₹${tradePriceWithTax}`,
+        ],
+      });
+      setProductModalOpen(false);
+      setEditingProduct(null);
+      setToastMessage(`Added product ${name} (${code}).`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleUpdateProduct = async (product: Product, input: ProductFormInput) => {
+    if (!authUser || !isAdmin) return;
+    const code = sanitizeText(input.code, PRODUCT_LIMITS.codeMax).toUpperCase();
+    const name = sanitizeText(input.name, PRODUCT_LIMITS.nameMax);
+    const packSize = sanitizeText(input.packSize, PRODUCT_LIMITS.packSizeMax);
+    const notes = sanitizeText(input.notes, PRODUCT_LIMITS.notesMax);
+    const rawMrp = input.mrp.trim() === '' ? 0 : Number(input.mrp);
+    const mrp = Number.isFinite(rawMrp)
+      ? Math.max(0, Math.min(PRODUCT_LIMITS.maxMrp, Math.round(rawMrp * 100) / 100))
+      : 0;
+    const { tradePrice, gstPercent, tradePriceWithTax } = sanitizeProductPricing(
+      input.tradePrice,
+      input.gstPercent
+    );
+    const path = `products/${product.id}`;
+    try {
+      await updateDoc(doc(db, 'products', product.id), {
+        code,
+        name,
+        category: input.category,
+        packSize,
+        mrp,
+        tradePrice,
+        gstPercent,
+        tradePriceWithTax,
+        status: input.status,
+        notes,
+        updatedAt: serverTimestamp(),
+      });
+      const prevTradePrice = product.tradePrice ?? 0;
+      const prevGstPercent = product.gstPercent ?? 0;
+      const prevTradePriceWithTax =
+        product.tradePriceWithTax ??
+        calculateTradePriceWithTax(prevTradePrice, prevGstPercent);
+      const diff = buildFieldChangeEntries([
+        { label: 'Code', before: product.code, after: code },
+        { label: 'Name', before: product.name, after: name },
+        { label: 'Category', before: product.category, after: input.category },
+        { label: 'Pack Size', before: product.packSize, after: packSize },
+        { label: 'MRP', before: `₹${product.mrp}`, after: `₹${mrp}` },
+        { label: 'Trade Price', before: `₹${prevTradePrice}`, after: `₹${tradePrice}` },
+        { label: 'GST %', before: `${prevGstPercent}%`, after: `${gstPercent}%` },
+        {
+          label: 'Trade Price w/ Tax',
+          before: `₹${prevTradePriceWithTax}`,
+          after: `₹${tradePriceWithTax}`,
+        },
+        { label: 'Status', before: product.status, after: input.status },
+      ]);
+      if (diff.changes.length > 0) {
+        await recordAdminAuditLog({
+          entityType: 'product',
+          entityId: product.id,
+          entityName: name,
+          action: 'update',
+          summary: diff.summary,
+          changes: diff.changes,
+        });
+      }
+      setProductModalOpen(false);
+      setEditingProduct(null);
+      setToastMessage(`Updated product ${name}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteProduct = async (product: Product) => {
+    if (!authUser || !isAdmin) return;
+    const path = `products/${product.id}`;
+    try {
+      const affectedDealers = dealers.filter((d) =>
+        (d.productIds ?? []).includes(product.id)
+      );
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'products', product.id));
+      for (const dealer of affectedDealers) {
+        const cleaned = sanitizeProductIds(
+          (dealer.productIds ?? []).filter((id) => id !== product.id)
+        );
+        batch.update(doc(db, 'dealers', dealer.id), {
+          productIds: cleaned,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      await recordAdminAuditLog({
+        entityType: 'product',
+        entityId: product.id,
+        entityName: product.name,
+        action: 'delete',
+        summary: `Deleted product ${product.name} (${product.code})`,
+        changes:
+          affectedDealers.length > 0
+            ? [`Unmapped from ${affectedDealers.length} dealer(s)`]
+            : [`Code: ${product.code}`],
+      });
+      if (mappingProductId === product.id) {
+        setMappingProductId(null);
+      }
+      if (dealerFilters.productId === product.id) {
+        setDealerFilters((prev) => ({ ...prev, productId: 'All' }));
+      }
+      setToastMessage(`Deleted product ${product.name}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleMapProductDealers = async (
+    product: Product,
+    selectedDealerIds: string[]
+  ) => {
+    if (!authUser) return;
+    const selectedSet = new Set(selectedDealerIds);
+    const editableDealers = isAdmin
+      ? scopedDealers
+      : scopedDealers.filter((d) => d.ownerId === authUser.uid);
+
+    const updates: Array<{ dealer: Dealer; nextProductIds: string[] }> = [];
+    for (const dealer of editableDealers) {
+      const currentIds = sanitizeProductIds(dealer.productIds ?? [], validProductIdSet);
+      const hasProduct = currentIds.includes(product.id);
+      const shouldHave = selectedSet.has(dealer.id);
+      if (hasProduct === shouldHave) continue;
+      if (shouldHave) {
+        if (currentIds.length >= PRODUCT_LIMITS.maxPerDealer) {
+          continue;
+        }
+        updates.push({
+          dealer,
+          nextProductIds: sanitizeProductIds(
+            [...currentIds, product.id],
+            validProductIdSet
+          ),
+        });
+      } else {
+        updates.push({
+          dealer,
+          nextProductIds: sanitizeProductIds(
+            currentIds.filter((id) => id !== product.id),
+            validProductIdSet
+          ),
+        });
+      }
+    }
+
+    if (updates.length === 0) {
+      setMappingProductId(null);
+      return;
+    }
+
+    setSavingProductMapping(true);
+    try {
+      const chunkSize = 400;
+      for (let i = 0; i < updates.length; i += chunkSize) {
+        const slice = updates.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+        for (const item of slice) {
+          batch.update(doc(db, 'dealers', item.dealer.id), {
+            productIds: item.nextProductIds,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+      if (isAdmin) {
+        await recordAdminAuditLog({
+          entityType: 'product',
+          entityId: product.id,
+          entityName: product.name,
+          action: 'update',
+          summary: `Updated dealer mapping for ${product.name} (${updates.length} dealer${updates.length === 1 ? '' : 's'})`,
+          changes: [`Dealers updated: ${updates.length}`],
+        });
+      }
+      setMappingProductId(null);
+      setToastMessage(
+        `Updated ${product.name} mapping for ${updates.length} dealer${updates.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `products/${product.id}`);
+    } finally {
+      setSavingProductMapping(false);
+    }
+  };
+
+  const handleToggleFollowUp = async (id: string) => {
+    const target = followUps.find((f) => f.id === id);
+    if (!target) return;
+    const nextCompleted = !target.completed;
+    const path = `followUps/${id}`;
+    try {
+      await updateDoc(doc(db, 'followUps', id), {
+        completed: nextCompleted,
+        completedDate: nextCompleted ? todayIso : '',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleAddFollowUp = async (input: FollowUpFormInput) => {
+    if (!authUser) return;
+    const dealer = dealersById.get(input.dealerId);
+    const usersPool = isAdmin ? allUsers : accessibleUsers;
+    const ownerUid =
+      dealer?.ownerId &&
+      canScheduleVisitFor(profile, dealer.ownerId, usersPool, isAdmin)
+        ? dealer.ownerId
+        : authUser.uid;
+    const id = makeDocId('fu');
+    const path = `followUps/${id}`;
+    try {
+      await setDoc(doc(db, 'followUps', id), {
+        dealerId: input.dealerId,
+        visitId: '',
+        title: sanitizeText(input.title, FIELD_LIMITS.followUpTitle),
+        dueDate: input.dueDate,
+        priority: input.priority,
+        completed: false,
+        completedDate: '',
+        ownerId: ownerUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Follow-up added.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const handleDeleteFollowUp = async (id: string) => {
+    const path = `followUps/${id}`;
+    try {
+      await deleteDoc(doc(db, 'followUps', id));
+      setToastMessage('Follow-up removed.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const downloadCsv = (rows: Visit[], suffix: string) => {
+    const csv = formatVisitsCsv(rows, dealers, routes);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `fieldline-${suffix}-${todayIso}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setToastMessage(`Exported ${rows.length} visits to CSV.`);
+  };
+
+  const handleExportCsv = () => {
+    downloadCsv(filteredVisits, 'visits');
+  };
+
+  const handleExportOrgCsv = (ownerFilter: string) => {
+    const rows = filterRecordsByOwner(visits, ownerFilter);
+    downloadCsv(rows, ownerFilter === 'all' ? 'team-visits' : 'rep-visits');
+  };
+
+  const handleOpenOnMap = (stopId: string) => {
+    setMapFocusStopId(stopId);
+    setActiveSection('map');
+  };
+
+  const quotaBanner = mapsQuotaExceeded ? (
+    <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+      <span>
+        Google Maps Platform quota reached. If you are the app owner, visit{' '}
+        <a
+          href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline font-semibold text-amber-950 hover:text-amber-800"
+        >
+          maps developer site
+        </a>{' '}
+        for instructions to update your account.
+      </span>
+    </div>
+  ) : null;
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-white flex flex-col">
+        {quotaBanner}
+        <div className="flex-1 flex items-center justify-center">
+          <p className="text-sm text-slate-500">Loading {COMPANY_PROFILE.shortName}...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <>
+        {quotaBanner}
+        <LoginScreen
+          loading={authBusy}
+          error={authError}
+          onSignInWithGoogle={() => void handleSignIn()}
+        />
+      </>
+    );
+  }
+
+  if (!bootstrapReady || !profile) {
+    return (
+      <div className="min-h-screen bg-white flex flex-col">
+        {quotaBanner}
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="text-center space-y-3">
+            <p className="font-display text-base font-semibold text-slate-900">
+              Syncing your HQ &amp; Routes
+            </p>
+            <p className="text-xs text-slate-500">
+              Mapping {authUser.email} to Firestore workspace...
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="text-xs font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2"
+            >
+              Switch account
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isBlocked) {
+    return (
+      <>
+        {quotaBanner}
+        <BlockedAccountScreen
+          displayName={profile.displayName}
+          email={profile.email || authUser.email || ''}
+          onSignOut={() => void handleSignOut()}
+        />
+      </>
+    );
+  }
+
+  const totalAdminUsersCount =
+    allUsers.length + filterPendingInvites(userInvites, allUsers).length;
+
+  return (
+    <div className="min-h-screen flex flex-col bg-white text-slate-900">
+      {quotaBanner}
+      <div className="flex-1 flex min-w-0">
+        <Sidebar
+        activeSection={activeSection}
+        onSelectSection={(section) => {
+          if (section === 'admin') {
+            setAdminInitialTab('home');
+            setAdminNavKey((n) => n + 1);
+          }
+          setActiveSection(section);
+        }}
+        profile={profile}
+        isAdmin={isAdmin}
+        counts={{
+          todayVisits: todayVisits.length,
+          openFollowUps: openFollowUps.length,
+          dealers: scopedDealers.length,
+          products: products.length,
+          users: totalAdminUsersCount,
+        }}
+        sharingLocation={sharingLocation}
+        onShareLocation={() =>
+          void handleShareMyLocation({
+            source: 'manual',
+            context: 'Manual GPS share',
+          })
+        }
+        onClearLocation={() => void handleClearMyLocation()}
+        dailyRoute={activeDailyRoute}
+        hasAssignedRoutes={selectableRoutes.length > 0}
+        onOpenDailyRoute={() => setDailyRouteModalOpen(true)}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+        signingOut={signingOut}
+        onSignOut={() => setLogoutConfirmOpen(true)}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-6 lg:px-10 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="md:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-md shrink-0"
+            >
+              <Menu className="w-5 h-5" aria-hidden="true" />
+            </button>
+            <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-400 truncate">
+                {COMPANY_PROFILE.shortName}
+              </span>
+              <span className="text-slate-300 shrink-0" aria-hidden="true">
+                /
+              </span>
+              <span className="font-medium text-slate-900 truncate">
+                {SECTION_LABELS[activeSection]}
+              </span>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton variant="header" />
+            <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-slate-200 text-xs text-slate-600">
+              <span className="font-medium text-slate-900 max-w-[140px] truncate">
+                {profile.displayName}
+              </span>
+              <span className="font-mono text-[11px] font-semibold text-slate-500">
+                {formatRoleBadge(profile.role)}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={signingOut}
+              data-testid="header-logout-btn"
+              onClick={() => setLogoutConfirmOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:text-red-700 hover:border-red-200 hover:bg-red-50/70 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{signingOut ? 'Logging out...' : 'Logout'}</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="border-b border-slate-200 bg-slate-50/50 px-6 lg:px-10 py-2.5">
+          <div className="max-w-6xl w-full mx-auto flex flex-wrap items-center justify-between gap-2.5">
+            {!isAdmin && selectableRoutes.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setDailyRouteModalOpen(true)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:border-slate-400 hover:text-slate-900 transition-colors min-w-0 max-w-full"
+              >
+                <RouteIcon
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    activeDailyRoute ? 'text-emerald-600' : 'text-slate-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {activeDailyRoute
+                    ? `Today's Route: ${activeDailyRoute.code} — ${activeDailyRoute.name}${
+                        activeDailyRoute.assignedUserId &&
+                        activeDailyRoute.assignedUserId !== profile.uid &&
+                        activeDailyRoute.assignedUserName
+                          ? ` (${activeDailyRoute.assignedUserName})`
+                          : ''
+                      }`
+                    : "Set Today's Route"}
+                </span>
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              <button
+                type="button"
+                onClick={() => openNewDealerModal()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 hover:border-slate-400 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Add Dealer</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openTelephonicOrderModal()}
+                disabled={dealers.length === 0}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 hover:border-emerald-400 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              >
+                <PhoneCall className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Telephonic Order</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openNewVisitModal()}
+                disabled={dealers.length === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Log Visit</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <main
+          className={`flex-1 px-6 lg:px-10 py-6 lg:py-8 w-full mx-auto ${
+            activeSection === 'overview' ||
+            activeSection === 'admin' ||
+            activeSection === 'reports' ||
+            activeSection === 'pricelist'
+              ? 'max-w-7xl'
+              : 'max-w-6xl'
+          }`}
+        >
+          {!isAdmin &&
+            hasSubordinates &&
+            activeSection !== 'overview' &&
+            activeSection !== 'admin' &&
+            activeSection !== 'reports' &&
+            activeSection !== 'pricelist' && (
+            <div className="mb-6 pb-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-slate-600">
+                <span className="font-mono font-semibold text-slate-900">
+                  {formatRoleBadge(profile.role)}
+                </span>
+                <span>
+                  Team view ({accessibleUsers.length - 1} subordinate
+                  {accessibleUsers.length - 1 === 1 ? '' : 's'})
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="supervisor-team-scope"
+                  className="text-xs font-medium text-slate-500 whitespace-nowrap"
+                >
+                  Viewing:
+                </label>
+                <select
+                  id="supervisor-team-scope"
+                  value={effectiveScope}
+                  onChange={(e) => setAdminScopeUserId(e.target.value)}
+                  className="px-3 py-1.5 text-xs text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+                >
+                  <option value="all">
+                    My Team (Self + {accessibleUsers.length - 1} Subordinate
+                    {accessibleUsers.length - 1 === 1 ? '' : 's'})
+                  </option>
+                  {accessibleUsers.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      [{formatRoleBadge(u.role)}] {u.displayName || u.email}
+                      {u.uid === profile.uid ? ' (You)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {isAdmin &&
+            activeSection !== 'overview' &&
+            activeSection !== 'admin' &&
+            activeSection !== 'reports' &&
+            activeSection !== 'pricelist' &&
+            adminScopeUserId !== 'all' && (
+            <div className="mb-6 pb-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <p className="text-xs text-slate-600">
+                Inspecting workspace for{' '}
+                <strong className="font-semibold text-slate-900">
+                  {allUsers.find((u) => u.uid === adminScopeUserId)?.displayName ||
+                    'Salesperson'}
+                </strong>
+              </p>
+              <button
+                type="button"
+                onClick={() => setAdminScopeUserId('all')}
+                className="text-xs font-medium text-slate-900 underline underline-offset-2 hover:text-slate-600 whitespace-nowrap"
+              >
+                Show All Team
+              </button>
+            </div>
+          )}
+          {isAdmin && hasLegacySample && activeSection !== 'admin' && (
+            <div className="mb-6 pb-5 border-b border-amber-200 bg-amber-50/70 -mx-6 lg:-mx-10 px-6 lg:px-10 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-amber-950">
+                  Pre-existing sample records detected in workspace
+                </p>
+                <p className="mt-0.5 text-xs text-amber-800">
+                  Indian units (₹ INR, en-IN, km) are active. Permanently delete all pre-existing
+                  HQs, routes, dealers, visits, and follow-ups to start fresh.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {confirmBannerReset ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={() => void handleAdminClearAllWorkspaceData()}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      {resettingWorkspace ? 'Deleting...' : 'Confirm Delete All'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingWorkspace}
+                      onClick={() => setConfirmBannerReset(false)}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:border-slate-400 transition-colors whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBannerReset(true)}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 transition-colors whitespace-nowrap"
+                    >
+                      Delete All Existing Data
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminInitialTab('settings');
+                        setAdminNavKey((n) => n + 1);
+                        setActiveSection('admin');
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 rounded-lg hover:border-amber-500 transition-colors whitespace-nowrap"
+                    >
+                      Admin Console
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeSection === 'overview' && (
+            <OverviewView
+              todayIso={todayIso}
+              currentUser={profile}
+              isAdmin={isAdmin}
+              accessibleUsers={isAdmin ? allUsers : accessibleUsers}
+              allVisits={visits}
+              allDealers={dealers}
+              allRoutes={routes}
+              allFollowUps={followUps}
+              dealersById={dealersById}
+              activeDailyRoute={activeDailyRoute}
+              activeRouteCount={activeRouteCount}
+              dailyVisitGoal={dailyVisitGoal}
+              selectedScopeUserId={effectiveScope}
+              onChangeScopeUserId={setAdminScopeUserId}
+              onCheckIn={(id) => void handleCheckIn(id)}
+              onStartComplete={(visit) => setCompletingVisitId(visit.id)}
+              onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
+              onToggleFollowUp={(id) => void handleToggleFollowUp(id)}
+              onScheduleForDealer={(dealerId) => openNewVisitModal(dealerId)}
+              onNavigate={setActiveSection}
+              onOpenMemberOnMap={(uid) => handleOpenOnMap(`member:${uid}`)}
+              onOpenAdminAssignments={
+                isAdmin
+                  ? () => {
+                      setAdminInitialTab('assignments');
+                      setAdminNavKey((n) => n + 1);
+                      setActiveSection('admin');
+                    }
+                  : undefined
+              }
+              onOpenMonthlySummary={() => setMonthlySummaryModalOpen(true)}
+              onOpenNewDealer={() => openNewDealerModal()}
+              onOpenNewVisit={() => openNewVisitModal()}
+              onOpenTelephonicOrder={() => openTelephonicOrderModal()}
+            />
+          )}
+
+          {activeSection === 'visits' && (
+            <VisitsView
+              todayIso={todayIso}
+              visits={filteredVisits}
+              totalVisitCount={scopedVisits.length}
+              dealersById={dealersById}
+              routes={scopedRoutes}
+              currentUserId={profile.uid}
+              usersById={usersPoolById}
+              canEditOrderForVisit={(visit) =>
+                canEditVisitOrder(
+                  profile,
+                  visit,
+                  isAdmin ? allUsers : accessibleUsers,
+                  isAdmin
+                )
+              }
+              filters={visitFilters}
+              onChangeFilters={setVisitFilters}
+              onCheckIn={(id) => void handleCheckIn(id)}
+              onStartComplete={(visit) => setCompletingVisitId(visit.id)}
+              onSelectVisit={(visit) => {
+                setSelectedVisitAutoEditOrder(false);
+                setSelectedVisitId(visit.id);
+              }}
+              onEditVisitOrder={(visit) => {
+                setSelectedVisitAutoEditOrder(true);
+                setSelectedVisitId(visit.id);
+              }}
+              onExportCsv={handleExportCsv}
+              onOpenMonthlySummary={() => setMonthlySummaryModalOpen(true)}
+              onOpenNewVisit={() => openNewVisitModal()}
+              onOpenTelephonicOrder={() => openTelephonicOrderModal()}
+            />
+          )}
+
+          {activeSection === 'dealers' && (
+            <DealersView
+              todayIso={todayIso}
+              dealers={filteredDealers}
+              totalDealerCount={scopedDealers.length}
+              hqs={mergedHqs}
+              routes={isAdmin ? routes : scopedRoutes}
+              products={products}
+              filters={dealerFilters}
+              onChangeFilters={setDealerFilters}
+              onSelectDealer={(dealer) => setSelectedDealerId(dealer.id)}
+              onEditDealer={(dealer) => openEditDealerModal(dealer)}
+              onScheduleVisit={(dealerId) => openNewVisitModal(dealerId)}
+              onTelephonicOrder={(dealerId) => openTelephonicOrderModal(dealerId)}
+              onOpenNewDealer={() => openNewDealerModal()}
+            />
+          )}
+
+          {activeSection === 'map' && (
+            <FieldMapView
+              hqs={mergedHqs}
+              routes={scopedRoutes}
+              dealers={scopedDealers}
+              todayVisits={todayVisits}
+              allVisits={scopedVisits}
+              todayIso={todayIso}
+              currentUser={profile}
+              isAdmin={isAdmin}
+              teamUsers={isAdmin ? allUsers : subordinateUsers}
+              initialFocusStopId={mapFocusStopId}
+              onClearInitialFocus={() => setMapFocusStopId(null)}
+              onInspectDealer={(dealerId) => setSelectedDealerId(dealerId)}
+              onInspectVisit={(visitId) => setSelectedVisitId(visitId)}
+              onScheduleVisit={(dealerId) => openNewVisitModal(dealerId)}
+              onInspectSubordinate={
+                isAdmin
+                  ? (uid) => {
+                      setAdminScopeUserId(uid);
+                      setActiveSection('overview');
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          {activeSection === 'followups' && (
+            <FollowUpsView
+              todayIso={todayIso}
+              followUps={scopedFollowUps}
+              dealers={scopedDealers}
+              dealersById={dealersById}
+              onToggleFollowUp={(id) => void handleToggleFollowUp(id)}
+              onAddFollowUp={(input) => void handleAddFollowUp(input)}
+              onDeleteFollowUp={(id) => void handleDeleteFollowUp(id)}
+            />
+          )}
+
+          {activeSection === 'pricelist' && (
+            <PriceListView
+              products={products}
+              todayIso={todayIso}
+              onNotify={(msg) => setToastMessage(msg)}
+            />
+          )}
+
+          {activeSection === 'reports' && (
+            <ReportsView
+              todayIso={todayIso}
+              isAdmin={isAdmin}
+              currentUser={profile}
+              accessibleUsers={accessibleUsers}
+              allowedUserIds={
+                isAdmin
+                  ? allUsers.map((u) => u.uid)
+                  : accessibleUsers.map((u) => u.uid)
+              }
+              dailyVisitGoal={dailyVisitGoal}
+              users={isAdmin ? allUsers : accessibleUsers}
+              hqs={mergedHqs}
+              routes={
+                isAdmin
+                  ? routes
+                  : routes.filter(
+                      (r) =>
+                        accessibleUidSet.has(r.ownerId) ||
+                        accessibleUidSet.has(r.assignedUserId)
+                    )
+              }
+              dealers={
+                isAdmin
+                  ? dealers
+                  : dealers.filter((d) => accessibleUidSet.has(d.ownerId))
+              }
+              products={products}
+              visits={
+                isAdmin
+                  ? visits
+                  : visits.filter((v) => accessibleUidSet.has(v.ownerId))
+              }
+              onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
+              onSelectDealer={(dealerId) => setSelectedDealerId(dealerId)}
+              onNotify={(msg) => setToastMessage(msg)}
+            />
+          )}
+
+          {activeSection === 'admin' && isAdmin && (
+            <AdminConsoleView
+              currentUserId={profile.uid}
+              currentUserProfile={profile}
+              primaryAdminEmail={ADMIN_EMAIL}
+              todayIso={todayIso}
+              dailyVisitGoal={dailyVisitGoal}
+              initialTab={adminInitialTab}
+              navKey={adminNavKey}
+              users={allUsers}
+              userInvites={userInvites}
+              hqs={mergedHqs}
+              routes={routes}
+              dealers={dealers}
+              products={products}
+              dealersByProductId={adminDealersByProductId}
+              visits={visits}
+              followUps={followUps}
+              followUpCount={followUps.length}
+              hasLegacySample={hasLegacySample}
+              auditLogs={auditLogs}
+              hasSheetsToken={hasSheetsToken}
+              getAccessToken={getWorkspaceAccessToken}
+              onAuthorizeSheets={handleAuthorizeSheets}
+              linkedSheet={linkedSheet}
+              lastSyncedAt={lastSyncedAt}
+              onUpdateLinkedSheet={handleUpdateLinkedSheet}
+              onCommitSheetImport={handleCommitSheetImport}
+              eodSyncConfig={eodSyncConfig}
+              eodSyncRunning={eodSyncRunning}
+              eodNeedsSheetsAuth={eodNeedsSheetsAuth}
+              onSaveEodSyncConfig={handleSaveEodSyncConfig}
+              onRunEodSyncNow={() => executeEodSync('manual')}
+              monthlyArchiveConfig={monthlyArchiveConfig}
+              monthlyArchiving={monthlyArchiving}
+              onSaveMonthlyArchivePolicy={handleSaveMonthlyArchivePolicy}
+              onArchivePriorMonthsToSheets={handleArchivePriorMonthsToSheets}
+              onDownloadExcelNow={handleDownloadExcelNow}
+              onNotify={(msg) => setToastMessage(msg)}
+              onUpdateDailyVisitGoal={handleUpdateDailyVisitGoal}
+              onClearAllWorkspaceData={handleAdminClearAllWorkspaceData}
+              onAddUser={handleAdminAddUser}
+              onEditUser={handleAdminEditUser}
+              onEditInvite={handleAdminEditInvite}
+              onCreateHQ={handleCreateHQ}
+              onEditHQ={handleAdminEditHQ}
+              onDeleteHQ={handleDeleteHQ}
+              onCreateRoute={handleCreateRoute}
+              onEditRoute={handleAdminEditRoute}
+              onToggleRouteStatus={handleToggleRouteStatus}
+              onDeleteRoute={handleDeleteRoute}
+              onOpenRouteOnMap={(routeId) => handleOpenOnMap(`route:${routeId}`)}
+              onOpenMemberOnMap={(uid) => handleOpenOnMap(`member:${uid}`)}
+              onOpenNewProduct={() => openNewProductModal()}
+              onEditProduct={(product) => openEditProductModal(product)}
+              onDeleteProduct={(product) => handleDeleteProduct(product)}
+              onMapProductDealers={(product) => setMappingProductId(product.id)}
+              onUpdateUserRole={handleAdminUpdateUserRole}
+              onUpdateUserManager={handleAdminUpdateUserManager}
+              onUpdateUserHQ={handleAdminUpdateUserHQ}
+              onToggleUserBlock={handleAdminToggleUserBlock}
+              onDeleteUser={handleAdminDeleteUser}
+              onUpdateInviteRole={handleAdminUpdateInviteRole}
+              onUpdateInviteManager={handleAdminUpdateInviteManager}
+              onUpdateInviteHQ={handleAdminUpdateInviteHQ}
+              onToggleInviteBlock={handleAdminToggleInviteBlock}
+              onDeleteInvite={handleAdminDeleteInvite}
+              onReassignRoute={handleAdminReassignRoute}
+              onReassignDealerRoute={handleAdminReassignDealerRoute}
+              onDeleteDealer={handleDeleteDealer}
+              onDeleteVisit={handleDeleteVisit}
+              onInspectUserWorkspace={(uid) => {
+                setAdminScopeUserId(uid);
+                setActiveSection('overview');
+              }}
+              onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
+              onExportOrgCsv={handleExportOrgCsv}
+            />
+          )}
+        </main>
+      </div>
+
+      <VisitModal
+        open={visitModalOpen}
+        mode={visitModalMode}
+        todayIso={todayIso}
+        dealers={dealers}
+        routes={isAdmin ? routes : selectableRoutes}
+        visits={visits}
+        products={products}
+        dailyRoute={!isAdmin ? activeDailyRoute : null}
+        initialDealerId={visitModalDealerId}
+        currentUserId={profile.uid}
+        schedulableUsers={
+          isAdmin
+            ? [
+                profile,
+                ...allUsers.filter(
+                  (u) => u.uid !== profile.uid && isFieldRole(u)
+                ),
+              ]
+            : accessibleUsers
+        }
+        onClose={() => setVisitModalOpen(false)}
+        onSubmit={(input) => void handleCreateVisit(input)}
+      />
+
+      <DailyRouteModal
+        open={!isAdmin && (dailyRouteModalOpen || isFirstLoginDailyRoutePrompt)}
+        todayIso={todayIso}
+        salespersonName={profile.displayName}
+        hqName={profile.hqName}
+        currentUserId={profile.uid}
+        users={accessibleUsers}
+        routes={selectableRoutes}
+        dealers={dealers}
+        activeRouteId={activeDailyRoute?.id ?? null}
+        isFirstLoginPrompt={!dailyRouteModalOpen && isFirstLoginDailyRoutePrompt}
+        saving={savingDailyRoute}
+        onConfirm={(route) => handleSetDailyRoute(route)}
+        onClear={activeDailyRoute ? () => handleClearDailyRoute() : undefined}
+        onDismiss={() => {
+          setDailyRouteModalOpen(false);
+          setDailyRouteDismissedDate(todayIso);
+        }}
+      />
+
+      <CompleteVisitModal
+        visit={completingVisit}
+        dealer={completingVisit ? dealersById.get(completingVisit.dealerId) : undefined}
+        products={products}
+        todayIso={todayIso}
+        onClose={() => setCompletingVisitId(null)}
+        onConfirm={(payload) => void handleCompleteVisit(payload)}
+      />
+
+      <DealerModal
+        open={dealerModalOpen}
+        dealer={editingDealer}
+        routes={isAdmin ? routes : selectableRoutes}
+        products={products}
+        profileHqName={profile.hqName}
+        onClose={() => {
+          setDealerModalOpen(false);
+          setEditingDealer(null);
+        }}
+        onSubmit={(input, target) =>
+          target ? handleUpdateDealer(target, input) : handleCreateDealer(input)
+        }
+      />
+
+      <ProductModal
+        open={productModalOpen}
+        product={editingProduct}
+        existingProducts={products}
+        onClose={() => {
+          setProductModalOpen(false);
+          setEditingProduct(null);
+        }}
+        onSubmit={(input, target) =>
+          target ? handleUpdateProduct(target, input) : handleCreateProduct(input)
+        }
+      />
+
+      <MapProductDealersModal
+        product={mappingProduct}
+        dealers={
+          isAdmin
+            ? scopedDealers
+            : scopedDealers.filter((d) => d.ownerId === authUser.uid)
+        }
+        routes={isAdmin ? routes : scopedRoutes}
+        saving={savingProductMapping}
+        onClose={() => setMappingProductId(null)}
+        onSave={(product, selectedDealerIds) =>
+          handleMapProductDealers(product, selectedDealerIds)
+        }
+      />
+
+      <VisitDetailDrawer
+        visit={selectedVisit}
+        dealer={selectedVisit ? dealersById.get(selectedVisit.dealerId) : undefined}
+        products={products}
+        todayIso={todayIso}
+        isAdmin={isAdmin}
+        canEditOrder={
+          selectedVisit
+            ? canEditVisitOrder(
+                profile,
+                selectedVisit,
+                isAdmin ? allUsers : accessibleUsers,
+                isAdmin
+              )
+            : false
+        }
+        canDelete={
+          selectedVisit
+            ? isAdmin || selectedVisit.ownerId === profile.uid
+            : false
+        }
+        ownerName={
+          selectedVisit
+            ? usersPoolById.get(selectedVisit.ownerId)?.displayName
+            : undefined
+        }
+        ownerRoleLabel={
+          selectedVisit && usersPoolById.get(selectedVisit.ownerId)
+            ? formatRoleBadge(usersPoolById.get(selectedVisit.ownerId)!.role)
+            : undefined
+        }
+        initialEditOrder={selectedVisitAutoEditOrder}
+        onClose={() => {
+          setSelectedVisitId(null);
+          setSelectedVisitAutoEditOrder(false);
+        }}
+        onCheckIn={(id) => void handleCheckIn(id)}
+        onStartComplete={(visit) => {
+          setSelectedVisitId(null);
+          setSelectedVisitAutoEditOrder(false);
+          setCompletingVisitId(visit.id);
+        }}
+        onCancelVisit={(id) => void handleCancelVisit(id)}
+        onReopenVisit={(id) => void handleReopenVisit(id)}
+        onUpdateNotes={(id, notes) => void handleUpdateVisitNotes(id, notes)}
+        onUpdateVisitOrder={(
+          visit,
+          orderItems,
+          orderValue,
+          newlyMappedProductIds,
+          discount
+        ) =>
+          handleUpdateVisitOrder(
+            visit,
+            orderItems,
+            orderValue,
+            newlyMappedProductIds,
+            discount
+          )
+        }
+        onDeleteVisit={(id) => void handleDeleteVisit(id)}
+        onOpenOnMap={(visit) => handleOpenOnMap(`visit:${visit.id}`)}
+      />
+
+      <DealerDetailDrawer
+        dealer={selectedDealer}
+        todayIso={todayIso}
+        visits={visits}
+        followUps={followUps}
+        routes={isAdmin ? routes : scopedRoutes}
+        products={products}
+        onClose={() => setSelectedDealerId(null)}
+        onEditDealer={(dealer) => openEditDealerModal(dealer)}
+        onScheduleVisit={(dealerId) => openNewVisitModal(dealerId)}
+        onTelephonicOrder={(dealerId) => openTelephonicOrderModal(dealerId)}
+        onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
+        onOpenOnMap={(dealerId) => handleOpenOnMap(`dealer:${dealerId}`)}
+        onUpdateDealerLocation={(dealer, lat, lng) =>
+          handleUpdateDealerLocation(dealer, lat, lng)
+        }
+        onUpdateDealerProducts={(dealer, productIds) =>
+          handleUpdateDealerProducts(dealer, productIds)
+        }
+      />
+
+      <MonthlySummaryModal
+        open={monthlySummaryModalOpen}
+        onClose={() => setMonthlySummaryModalOpen(false)}
+        todayIso={todayIso}
+        isAdmin={isAdmin}
+        currentUserId={profile.uid}
+        allowedUserIds={
+          isAdmin ? undefined : accessibleUsers.map((u) => u.uid)
+        }
+        allowPeriodToggle
+        dailyVisitGoal={dailyVisitGoal}
+        users={isAdmin ? allUsers : accessibleUsers}
+        hqs={mergedHqs}
+        routes={
+          isAdmin
+            ? routes
+            : routes.filter(
+                (r) =>
+                  accessibleUidSet.has(r.ownerId) ||
+                  accessibleUidSet.has(r.assignedUserId)
+              )
+        }
+        dealers={
+          isAdmin
+            ? dealers
+            : dealers.filter((d) => accessibleUidSet.has(d.ownerId))
+        }
+        products={products}
+        visits={
+          isAdmin
+            ? visits
+            : visits.filter((v) => accessibleUidSet.has(v.ownerId))
+        }
+        onSelectVisit={(visit) => {
+          setMonthlySummaryModalOpen(false);
+          setSelectedVisitId(visit.id);
+        }}
+        onNotify={(msg) => setToastMessage(msg)}
+      />
+
+      <OrderConfirmationModal
+        order={confirmedOrder}
+        todayIso={todayIso}
+        onClose={() => setConfirmedOrder(null)}
+      />
+
+      {logoutConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-[1px]"
+          onClick={() => {
+            if (!signingOut) setLogoutConfirmOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="logout-confirm-title"
+            data-testid="logout-confirm-modal"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm bg-white border border-slate-200 rounded-xl shadow-xl p-6 space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h2
+                id="logout-confirm-title"
+                className="font-display text-base font-semibold text-slate-900"
+              >
+                Log out of {COMPANY_PROFILE.shortName}?
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Signed in as{' '}
+                <span className="font-medium text-slate-900">
+                  {profile.displayName}
+                </span>{' '}
+                ({formatRoleBadge(profile.role)} · {profile.email || authUser.email}).
+                Your saved visits, orders, and routes stay synced in the cloud.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={signingOut}
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:border-slate-400 hover:text-slate-900 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={signingOut}
+                data-testid="confirm-logout-btn"
+                onClick={() => void handleSignOut()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{signingOut ? 'Logging out...' : 'Logout'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-5 md:left-[264px] z-50 px-4 py-2.5 text-xs font-medium text-white bg-slate-900 rounded-lg shadow-lg"
+        >
+          {toastMessage}
+        </div>
+      )}
+      <OfflineIndicator />
+      </div>
+    </div>
+  );
+}

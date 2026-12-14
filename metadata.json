@@ -1,0 +1,8 @@
+{
+  "name": "Sangam Fieldline",
+  "description": "Clean, minimalist dealer visit management for field sales teams. Schedule visits, log check-ins, manage dealer accounts, and track follow-ups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
