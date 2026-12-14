@@ -225,7 +225,7 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(
     visitsBlock.includes('isSubordinateUid(resource.data.ownerId)') &&
       visitsBlock.includes('canCreateVisit()') &&
-      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr)'),
+      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr, selfDoc)'),
     'Visits must allow supervisors to list and schedule visits for self and verified subordinates on accessible dealers/routes'
   );
 
@@ -434,9 +434,28 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(
     rules.includes('function getDealerDataOrNull(dealerId)') &&
       rules.includes('function canCreateVisit()') &&
-      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr)') &&
+      rules.includes('function canFieldUserCreateVisitOnDealer(data, dlr, selfDoc)') &&
       visitsBlock.includes('canCreateVisit()'),
     'Visits create rule must use lazy low-read canCreateVisit() so bulk and single visit assignments for self and subordinates stay under Firestore read limits'
+  );
+
+  // 39. Low-read route-first visit & follow-up batch creation plus dealer productIds-only update fast-path
+  const followUpsBlock = rules.slice(
+    rules.indexOf('match /followUps/{followUpId}'),
+    rules.indexOf('match /settings/{settingId}')
+  );
+  const validFollowUpBlock = rules.slice(
+    rules.indexOf('function isValidFollowUp(data)'),
+    rules.indexOf('function isValidWorkspaceSettings(data)')
+  );
+  assert.ok(
+    rules.includes('function isRouteAccessibleForTarget(routeId, verifiedSubUid)') &&
+      rules.includes("data.diff(prev).affectedKeys().hasOnly(['productIds', 'updatedAt'])") &&
+      rules.includes('function canCreateFollowUp()') &&
+      followUpsBlock.includes('canCreateFollowUp()') &&
+      !validFollowUpBlock.includes('isAdmin()') &&
+      !validFollowUpBlock.includes('isSubordinateUid('),
+    'Visit+productIds+followUp batch writes must use route-first short-circuiting, productIds fast-path, and pure-static isValidFollowUp with canCreateFollowUp()'
   );
 });
 

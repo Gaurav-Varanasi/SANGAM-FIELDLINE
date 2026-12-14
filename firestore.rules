@@ -220,6 +220,28 @@ service cloud.firestore {
       return isAccessibleRouteData(getRouteDataOrNull(routeId));
     }
 
+    function isRouteAccessibleForTarget(routeId, verifiedSubUid) {
+      let rt = getRouteDataOrNull(routeId);
+      return rt != null && (
+        ('assignedUserId' in rt && rt.assignedUserId == request.auth.uid) ||
+        ('ownerId' in rt && rt.ownerId == request.auth.uid) ||
+        (
+          verifiedSubUid != '' &&
+          (
+            ('assignedUserId' in rt && rt.assignedUserId == verifiedSubUid) ||
+            ('ownerId' in rt && rt.ownerId == verifiedSubUid)
+          )
+        ) ||
+        ('assignedUserId' in rt && rt.assignedUserId != verifiedSubUid && isSubordinateUid(rt.assignedUserId)) ||
+        (
+          'ownerId' in rt &&
+          rt.ownerId != verifiedSubUid &&
+          (!('assignedUserId' in rt) || rt.ownerId != rt.assignedUserId) &&
+          isSubordinateUid(rt.ownerId)
+        )
+      );
+    }
+
     function isHqValidForDealer(data, rt, selfDoc, admin) {
       return !('hqId' in data) ||
         data.hqId == '' ||
@@ -355,18 +377,33 @@ service cloud.firestore {
 
     function canFieldUserUpdateDealer(data, prev, selfDoc) {
       return hasAllowedFieldDealerUpdateKeys(data, prev) && (
-        (!('routeId' in data) || data.routeId == '')
+        data.diff(prev).affectedKeys().hasOnly(['productIds', 'updatedAt'])
           ? (
-              (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId)) &&
-              isHqValidForDealer(data, null, selfDoc, false) &&
+              ('ownerId' in prev && prev.ownerId == request.auth.uid) ||
               (
-                ('ownerId' in prev && prev.ownerId == request.auth.uid) ||
-                ('ownerId' in prev && prev.ownerId == data.ownerId) ||
-                ('ownerId' in prev && isSubordinateUid(prev.ownerId)) ||
-                ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId))
-              )
+                'routeId' in prev &&
+                prev.routeId != '' &&
+                'assignedRouteIds' in selfDoc &&
+                selfDoc.assignedRouteIds is list &&
+                prev.routeId in selfDoc.assignedRouteIds
+              ) ||
+              ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId)) ||
+              ('ownerId' in prev && prev.ownerId != request.auth.uid && isSubordinateUid(prev.ownerId))
             )
-          : canFieldUserUpdateDealerOnRoute(data, prev, selfDoc)
+          : (
+              (!('routeId' in data) || data.routeId == '')
+                ? (
+                    (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId)) &&
+                    isHqValidForDealer(data, null, selfDoc, false) &&
+                    (
+                      ('ownerId' in prev && prev.ownerId == request.auth.uid) ||
+                      ('ownerId' in prev && prev.ownerId == data.ownerId) ||
+                      ('ownerId' in prev && isSubordinateUid(prev.ownerId)) ||
+                      ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId))
+                    )
+                  )
+                : canFieldUserUpdateDealerOnRoute(data, prev, selfDoc)
+            )
       );
     }
 
@@ -484,7 +521,7 @@ service cloud.firestore {
       );
     }
 
-    function canFieldUserCreateVisitOnDealer(data, dlr) {
+    function canFieldUserCreateVisitOnDealer(data, dlr, selfDoc) {
       return dlr != null &&
         (
           data.routeId == '' ||
@@ -494,6 +531,7 @@ service cloud.firestore {
         (
           data.hqId == '' ||
           ('hqId' in dlr && dlr.hqId == data.hqId) ||
+          ('hqId' in selfDoc && selfDoc.hqId == data.hqId) ||
           exists(/databases/$(database)/documents/hqs/$(data.hqId))
         ) &&
         (
@@ -501,8 +539,15 @@ service cloud.firestore {
             data.ownerId == request.auth.uid &&
             (
               ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
-              ('ownerId' in dlr && isSubordinateUid(dlr.ownerId)) ||
-              ('routeId' in dlr && dlr.routeId != '' && isAccessibleRouteId(dlr.routeId))
+              (
+                'routeId' in dlr &&
+                dlr.routeId != '' &&
+                'assignedRouteIds' in selfDoc &&
+                selfDoc.assignedRouteIds is list &&
+                dlr.routeId in selfDoc.assignedRouteIds
+              ) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, '')) ||
+              ('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId))
             )
           ) ||
           (
@@ -511,11 +556,28 @@ service cloud.firestore {
             (
               ('ownerId' in dlr && dlr.ownerId == data.ownerId) ||
               ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
-              ('ownerId' in dlr && isSubordinateUid(dlr.ownerId)) ||
-              ('routeId' in dlr && dlr.routeId != '' && isAccessibleRouteId(dlr.routeId))
+              (
+                'routeId' in dlr &&
+                dlr.routeId != '' &&
+                'assignedRouteIds' in selfDoc &&
+                selfDoc.assignedRouteIds is list &&
+                dlr.routeId in selfDoc.assignedRouteIds
+              ) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, data.ownerId)) ||
+              (
+                'ownerId' in dlr &&
+                dlr.ownerId != data.ownerId &&
+                dlr.ownerId != request.auth.uid &&
+                isSubordinateUid(dlr.ownerId)
+              )
             )
           )
         );
+    }
+
+    function canFieldUserCreateVisit(data, selfDoc) {
+      let dlr = getDealerDataOrNull(data.dealerId);
+      return canFieldUserCreateVisitOnDealer(data, dlr, selfDoc);
     }
 
     function canNonRootCreateVisit(data) {
@@ -529,7 +591,7 @@ service cloud.firestore {
             isPasswordAuth() &&
             selfDoc != null &&
             isActiveProfileData(selfDoc) &&
-            canFieldUserCreateVisitOnDealer(data, getDealerDataOrNull(data.dealerId))
+            canFieldUserCreateVisit(data, selfDoc)
           );
     }
 
@@ -538,6 +600,81 @@ service cloud.firestore {
       return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
         ? canAdminCreateVisit(data)
         : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateVisit(data));
+    }
+
+    function canAdminCreateFollowUp(data) {
+      return exists(/databases/$(database)/documents/dealers/$(data.dealerId)) ||
+        existsAfter(/databases/$(database)/documents/dealers/$(data.dealerId));
+    }
+
+    function canFieldUserCreateFollowUpOnDealer(data, dlr, selfDoc) {
+      return dlr != null &&
+        (
+          (
+            data.ownerId == request.auth.uid &&
+            (
+              ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
+              (
+                'routeId' in dlr &&
+                dlr.routeId != '' &&
+                'assignedRouteIds' in selfDoc &&
+                selfDoc.assignedRouteIds is list &&
+                dlr.routeId in selfDoc.assignedRouteIds
+              ) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, '')) ||
+              ('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId))
+            )
+          ) ||
+          (
+            data.ownerId != request.auth.uid &&
+            isSubordinateUid(data.ownerId) &&
+            (
+              ('ownerId' in dlr && dlr.ownerId == data.ownerId) ||
+              ('ownerId' in dlr && dlr.ownerId == request.auth.uid) ||
+              (
+                'routeId' in dlr &&
+                dlr.routeId != '' &&
+                'assignedRouteIds' in selfDoc &&
+                selfDoc.assignedRouteIds is list &&
+                dlr.routeId in selfDoc.assignedRouteIds
+              ) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, data.ownerId)) ||
+              (
+                'ownerId' in dlr &&
+                dlr.ownerId != data.ownerId &&
+                dlr.ownerId != request.auth.uid &&
+                isSubordinateUid(dlr.ownerId)
+              )
+            )
+          )
+        );
+    }
+
+    function canFieldUserCreateFollowUp(data, selfDoc) {
+      let dlr = getDealerDataOrNull(data.dealerId);
+      return canFieldUserCreateFollowUpOnDealer(data, dlr, selfDoc);
+    }
+
+    function canNonRootCreateFollowUp(data) {
+      let selfDoc = getUserDataOrNull(request.auth.uid);
+      return (
+        (selfDoc != null && isAdminProfileData(selfDoc)) ||
+        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+      )
+        ? canAdminCreateFollowUp(data)
+        : (
+            isPasswordAuth() &&
+            selfDoc != null &&
+            isActiveProfileData(selfDoc) &&
+            canFieldUserCreateFollowUp(data, selfDoc)
+          );
+    }
+
+    function canCreateFollowUp() {
+      let data = incoming();
+      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
+        ? canAdminCreateFollowUp(data)
+        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateFollowUp(data));
     }
 
     function incoming() {
@@ -582,11 +719,11 @@ service cloud.firestore {
 
     function isValidVisitOrderItem(item) {
       return item is map &&
-        item.keys().hasAll([
+        item.keys().toSet().hasAll([
           'productId', 'productCode', 'productName', 'packSize',
           'quantity', 'unitPrice', 'lineTotal'
         ]) &&
-        item.keys().hasOnly([
+        item.keys().toSet().hasOnly([
           'productId', 'productCode', 'productName', 'packSize',
           'quantity', 'freeQuantity', 'unitPrice', 'gstPercent',
           'taxableAmount', 'gstAmount', 'lineTotal'
@@ -595,8 +732,8 @@ service cloud.firestore {
         item.productCode is string && item.productCode.size() >= 1 && item.productCode.size() <= 32 &&
         item.productName is string && item.productName.size() >= 1 && item.productName.size() <= 120 &&
         item.packSize is string && item.packSize.size() <= 60 &&
-        item.quantity is int && item.quantity >= 0 && item.quantity <= 100000 &&
-        (!('freeQuantity' in item) || (item.freeQuantity is int && item.freeQuantity >= 0 && item.freeQuantity <= 100000)) &&
+        ((item.quantity is int && item.quantity >= 0 && item.quantity <= 100000) || (item.quantity is number && item.quantity >= 0 && item.quantity <= 100000)) &&
+        (!('freeQuantity' in item) || (item.freeQuantity is int && item.freeQuantity >= 0 && item.freeQuantity <= 100000) || (item.freeQuantity is number && item.freeQuantity >= 0 && item.freeQuantity <= 100000)) &&
         (item.quantity >= 1 || ('freeQuantity' in item && item.freeQuantity >= 1)) &&
         item.unitPrice is number && item.unitPrice >= 0 && item.unitPrice <= 10000000 &&
         (!('gstPercent' in item) || (item.gstPercent is number && item.gstPercent >= 0 && item.gstPercent <= 100)) &&
@@ -897,12 +1034,12 @@ service cloud.firestore {
     }
 
     function isValidVisit(data) {
-      return data.keys().hasAll([
+      return data.keys().toSet().hasAll([
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'notes',
         'outcome', 'ownerId', 'createdAt', 'updatedAt'
       ]) &&
-      data.keys().hasOnly([
+      data.keys().toSet().hasOnly([
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
         'discountType', 'discountPercent', 'discountAmount',
@@ -949,7 +1086,6 @@ service cloud.firestore {
       data.completed is bool &&
       isOptionalIsoDate(data.completedDate) &&
       isValidId(data.ownerId) &&
-      (data.ownerId == request.auth.uid || isAdmin() || isSubordinateUid(data.ownerId)) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -1426,16 +1562,11 @@ service cloud.firestore {
         isAdmin()
       );
 
-      allow create: if isActiveUser() &&
-        isValidId(followUpId) &&
+      allow create: if isValidId(followUpId) &&
         isValidFollowUp(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
-        (
-          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId ||
-          isAdmin()
-        );
+        canCreateFollowUp();
 
       allow update: if isActiveUser() &&
         isValidId(followUpId) && (

@@ -4915,22 +4915,42 @@ export default function App() {
     const dealer = dealersById.get(input.dealerId);
     if (!dealer) return;
 
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const safeRouteId =
+      dealer.routeId && validIdRe.test(dealer.routeId.trim())
+        ? dealer.routeId.trim()
+        : '';
+    const safeHqId =
+      dealer.hqId && validIdRe.test(dealer.hqId.trim())
+        ? dealer.hqId.trim()
+        : '';
+    const dealerRoute = safeRouteId
+      ? routes.find((r) => r.id === safeRouteId)
+      : undefined;
+
     const usersPool = isAdmin ? allUsers : accessibleUsers;
-    const candidateOwner = dealer.ownerId || input.assignedOwnerId || authUser.uid;
-    const canAssignToCandidate = canScheduleVisitFor(
-      profile,
-      candidateOwner,
-      usersPool,
-      isAdmin
-    );
-    const ownerUid = canAssignToCandidate ? candidateOwner : authUser.uid;
+    const ownerCandidates = [
+      input.assignedOwnerId,
+      dealer.ownerId,
+      dealerRoute?.assignedUserId,
+      dealerRoute?.ownerId,
+      authUser.uid,
+    ].filter((uid): uid is string => typeof uid === 'string' && uid.trim().length > 0);
+    const ownerUid =
+      ownerCandidates.find((uid) =>
+        canScheduleVisitFor(profile, uid, usersPool, isAdmin)
+      ) ?? authUser.uid;
     const assigneeProfile = usersPool.find((u) => u.uid === ownerUid);
     const nowTime = getCurrentTimeHHMM();
     const visitId = makeDocId('vis');
     const cleanOrderItems = sanitizeVisitOrderItems(input.orderItems ?? []);
+    const parsedManualOrder = input.orderValue.trim() ? Number(input.orderValue) : 0;
+    const safeManualOrder = Number.isFinite(parsedManualOrder)
+      ? Math.max(0, Math.min(100_000_000, Math.round(parsedManualOrder * 100) / 100))
+      : 0;
     const orderSummary = calculateOrderSummary(
       cleanOrderItems,
-      input.orderValue.trim() ? Number(input.orderValue) : 0,
+      safeManualOrder,
       cleanOrderItems.length > 0
         ? {
             discountType: input.discountType ?? 'percent',
@@ -4939,12 +4959,11 @@ export default function App() {
           }
         : undefined
     );
-    const finalOrderValue =
-      cleanOrderItems.length > 0
-        ? orderSummary.grandTotal
-        : input.orderValue.trim()
-          ? Number(input.orderValue)
-          : 0;
+    const rawFinalOrderValue =
+      cleanOrderItems.length > 0 ? orderSummary.grandTotal : safeManualOrder;
+    const finalOrderValue = Number.isFinite(rawFinalOrderValue)
+      ? Math.max(0, Math.min(100_000_000, Math.round(rawFinalOrderValue * 100) / 100))
+      : 0;
 
     const currentDealerProductIds = sanitizeProductIds(
       dealer.productIds ?? [],
@@ -4959,68 +4978,85 @@ export default function App() {
       0,
       mergedDealerProductIds.length - currentDealerProductIds.length
     );
+    const canUpdateDealerProducts =
+      mappedNewCount > 0 &&
+      (isAdmin ||
+        dealer.ownerId === authUser.uid ||
+        (hasSubordinates && accessibleUidSet.has(dealer.ownerId)) ||
+        Boolean(dealerRoute));
+    const hasFollowUp = Boolean(
+      input.followUpTitle && input.followUpTitle.trim() && input.followUpDueDate
+    );
+
+    const safeDate = input.date.trim();
+    const safeScheduledTime = /^\d{2}:\d{2}$/.test((input.scheduledTime ?? '').trim())
+      ? (input.scheduledTime ?? '').trim()
+      : nowTime;
+    const safeCheckInTime =
+      input.status === 'In Progress' || input.status === 'Completed' ? nowTime : '';
+    const safeCheckOutTime = input.status === 'Completed' ? nowTime : '';
+    const isTelephonic = input.purpose === 'Telephonic Order';
+    const safeNotes = sanitizeText(input.notes, FIELD_LIMITS.visitNotes);
+    const safeOutcome =
+      isTelephonic && input.status === 'Completed'
+        ? 'Telephonic order received'
+        : '';
+    const visitPayload = {
+      dealerId: dealer.id,
+      routeId: safeRouteId,
+      hqId: safeHqId,
+      date: safeDate,
+      scheduledTime: safeScheduledTime,
+      purpose: input.purpose,
+      status: input.status,
+      checkInTime: safeCheckInTime,
+      checkOutTime: safeCheckOutTime,
+      orderValue: finalOrderValue,
+      orderItems: cleanOrderItems,
+      discountType: orderSummary.discountType,
+      discountPercent: orderSummary.discountPercent,
+      discountAmount: orderSummary.discountAmount,
+      notes: safeNotes,
+      outcome: safeOutcome,
+      ownerId: ownerUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const useMultiWriteBatch = canUpdateDealerProducts || hasFollowUp;
 
     const path = `visits/${visitId}`;
     try {
-      const batch = writeBatch(db);
-      const isTelephonic = input.purpose === 'Telephonic Order';
-      batch.set(doc(db, 'visits', visitId), {
-        dealerId: dealer.id,
-        routeId: dealer.routeId,
-        hqId: dealer.hqId,
-        date: input.date,
-        scheduledTime: /^\d{2}:\d{2}$/.test((input.scheduledTime ?? '').trim())
-          ? (input.scheduledTime ?? '').trim()
-          : nowTime,
-        purpose: input.purpose,
-        status: input.status,
-        checkInTime:
-          input.status === 'In Progress' || input.status === 'Completed' ? nowTime : '',
-        checkOutTime: input.status === 'Completed' ? nowTime : '',
-        orderValue: finalOrderValue,
-        orderItems: cleanOrderItems,
-        discountType: orderSummary.discountType,
-        discountPercent: orderSummary.discountPercent,
-        discountAmount: orderSummary.discountAmount,
-        notes: sanitizeText(input.notes, FIELD_LIMITS.visitNotes),
-        outcome:
-          isTelephonic && input.status === 'Completed'
-            ? 'Telephonic order received'
-            : '',
-        ownerId: ownerUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      if (!useMultiWriteBatch) {
+        await setDoc(doc(db, 'visits', visitId), visitPayload);
+      } else {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'visits', visitId), visitPayload);
 
-      if (
-        mappedNewCount > 0 &&
-        (isAdmin ||
-          dealer.ownerId === authUser.uid ||
-          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
-      ) {
-        batch.update(doc(db, 'dealers', dealer.id), {
-          productIds: mergedDealerProductIds,
-          updatedAt: serverTimestamp(),
-        });
+        if (canUpdateDealerProducts) {
+          batch.update(doc(db, 'dealers', dealer.id), {
+            productIds: mergedDealerProductIds,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (hasFollowUp) {
+          const fuId = makeDocId('fu');
+          batch.set(doc(db, 'followUps', fuId), {
+            dealerId: dealer.id,
+            visitId,
+            title: sanitizeText(input.followUpTitle ?? '', FIELD_LIMITS.followUpTitle),
+            dueDate: (input.followUpDueDate ?? '').trim(),
+            priority: 'Normal',
+            completed: false,
+            completedDate: '',
+            ownerId: ownerUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        await batch.commit();
       }
-
-      if (input.followUpTitle && input.followUpTitle.trim() && input.followUpDueDate) {
-        const fuId = makeDocId('fu');
-        batch.set(doc(db, 'followUps', fuId), {
-          dealerId: dealer.id,
-          visitId,
-          title: sanitizeText(input.followUpTitle, FIELD_LIMITS.followUpTitle),
-          dueDate: input.followUpDueDate,
-          priority: 'Normal',
-          completed: false,
-          completedDate: '',
-          ownerId: ownerUid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      await batch.commit();
       setVisitModalOpen(false);
       const assignedNote =
         ownerUid !== authUser.uid && assigneeProfile
@@ -5035,7 +5071,7 @@ export default function App() {
           dealerCode: dealer.code,
           dealerPhone: dealer.phone,
           dealerRouteName: dealer.routeName,
-          date: input.date,
+          date: safeDate,
           purpose: input.purpose,
           salespersonName:
             assigneeProfile?.displayName || profile?.displayName || '',
@@ -5044,18 +5080,63 @@ export default function App() {
           discountType: orderSummary.discountType,
           discountPercent: orderSummary.discountPercent,
           discountAmount: orderSummary.discountAmount,
-          notes: sanitizeText(input.notes, FIELD_LIMITS.visitNotes),
+          notes: safeNotes,
         });
       }
       setToastMessage(
         hasOrder
           ? `${isTelephonic ? 'Telephonic order' : 'Order'} confirmed & saved for ${dealer.name} (${formatCurrencyExact(finalOrderValue)}). Ready to send on WhatsApp.`
-          : mappedNewCount > 0
+          : canUpdateDealerProducts
             ? `Logged visit for ${dealer.name}${assignedNote} and mapped ${mappedNewCount} new product${mappedNewCount === 1 ? '' : 's'}.`
             : `Scheduled visit for ${dealer.name}${assignedNote}.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      const firstItem = cleanOrderItems[0];
+      handleFirestoreError(err, OperationType.CREATE, path, {
+        actorRole: profile?.role ?? null,
+        actorStatus: profile?.status ?? null,
+        isAdmin,
+        ownerUid,
+        requestedOwnerId: input.assignedOwnerId ?? null,
+        dealerId: dealer.id,
+        dealerOwnerId: dealer.ownerId,
+        routeId: safeRouteId,
+        routeAssignedUserId: dealerRoute?.assignedUserId ?? null,
+        routeOwnerId: dealerRoute?.ownerId ?? null,
+        hqId: safeHqId,
+        date: safeDate,
+        scheduledTime: safeScheduledTime,
+        checkInTime: safeCheckInTime,
+        checkOutTime: safeCheckOutTime,
+        discountType: orderSummary.discountType,
+        discountPercent: orderSummary.discountPercent,
+        discountAmount: orderSummary.discountAmount,
+        notesLen: safeNotes.length,
+        outcomeLen: safeOutcome.length,
+        writeMode: useMultiWriteBatch ? 'batch' : 'setDoc',
+        mappedNewCount,
+        canUpdateDealerProducts,
+        hasFollowUp,
+        orderItemCount: cleanOrderItems.length,
+        firstOrderItem: firstItem
+          ? {
+              productId: firstItem.productId,
+              productCodeLen: firstItem.productCode.length,
+              productNameLen: firstItem.productName.length,
+              packSizeLen: firstItem.packSize.length,
+              quantity: firstItem.quantity,
+              freeQuantity: firstItem.freeQuantity ?? 0,
+              unitPrice: firstItem.unitPrice,
+              gstPercent: firstItem.gstPercent ?? 0,
+              taxableAmount: firstItem.taxableAmount ?? 0,
+              gstAmount: firstItem.gstAmount ?? 0,
+              lineTotal: firstItem.lineTotal,
+            }
+          : null,
+        orderValue: finalOrderValue,
+        status: input.status,
+        purpose: input.purpose,
+      });
     }
   };
 
@@ -5079,7 +5160,7 @@ export default function App() {
     const resolvedOwnerUid = ownerAllowed ? requestedOwner : authUser.uid;
     const assigneeProfile = usersPool.find((u) => u.uid === resolvedOwnerUid);
 
-    const CHUNK_SIZE = 400;
+    const CHUNK_SIZE = 4;
     let createdCount = 0;
     let lastPath = 'visits/bulk';
 
