@@ -23,13 +23,17 @@ import {
   validateUserEditInput,
 } from '../utils/visitLogic';
 import {
-  CANONICAL_ROLES,
+  ASSIGNABLE_FIELD_ROLES,
   ROLE_META,
   formatRoleBadge,
   getEligibleManagers,
   isFieldRole,
   normalizeUserRole,
 } from '../utils/roleHierarchy';
+import {
+  formatUserIdentifier,
+  getDisplayContactEmail,
+} from '../utils/employeeAuth';
 import { AddressAutocompleteInput } from './AddressAutocompleteInput';
 
 export type AdminEditTarget =
@@ -64,6 +68,8 @@ export function AdminEditModal({
 }: AdminEditModalProps) {
   const [userForm, setUserForm] = useState<UserEditFormInput>({
     displayName: '',
+    mobile: '',
+    contactEmail: '',
     role: 'MR',
     hqId: '',
     status: 'active',
@@ -95,6 +101,8 @@ export function AdminEditModal({
     if (target.type === 'user') {
       setUserForm({
         displayName: target.user.displayName,
+        mobile: target.user.mobile ?? '',
+        contactEmail: getDisplayContactEmail(target.user),
         role: normalizeUserRole(target.user.role),
         hqId: target.user.hqId,
         status: isUserBlocked(target.user) ? 'blocked' : 'active',
@@ -103,6 +111,8 @@ export function AdminEditModal({
     } else if (target.type === 'invite') {
       setUserForm({
         displayName: target.invite.displayName,
+        mobile: '',
+        contactEmail: target.invite.email ?? '',
         role: normalizeUserRole(target.invite.role),
         hqId: target.invite.hqId,
         status: isUserBlocked(target.invite) ? 'blocked' : 'active',
@@ -159,9 +169,9 @@ export function AdminEditModal({
 
   const subtitle =
     target.type === 'user'
-      ? target.user.email
+      ? formatUserIdentifier(target.user)
       : target.type === 'invite'
-        ? `${target.invite.email} · Awaiting sign-in`
+        ? `${target.invite.email} · Legacy invite`
         : target.type === 'hq'
           ? `Updating HQ name automatically syncs mapped routes, salespeople, and dealers.`
           : `Updating route details automatically syncs mapped dealers and salesperson assignment.`;
@@ -171,9 +181,14 @@ export function AdminEditModal({
     if (submitting) return;
 
     if (target.type === 'user') {
-      const effectiveRole = target.lockAccess
-        ? normalizeUserRole(target.user.role)
-        : normalizeUserRole(userForm.role);
+      const existingRole = normalizeUserRole(target.user.role);
+      const requestedRole = normalizeUserRole(userForm.role);
+      const effectiveRole =
+        target.lockAccess || existingRole === 'ADMIN'
+          ? existingRole
+          : requestedRole === 'ADMIN'
+            ? existingRole
+            : requestedRole;
       const field = isFieldRole({ role: effectiveRole });
       const nextInput: UserEditFormInput = {
         ...userForm,
@@ -202,7 +217,14 @@ export function AdminEditModal({
     }
 
     if (target.type === 'invite') {
-      const effectiveRole = normalizeUserRole(userForm.role);
+      const existingRole = normalizeUserRole(target.invite.role);
+      const requestedRole = normalizeUserRole(userForm.role);
+      const effectiveRole =
+        existingRole === 'ADMIN'
+          ? existingRole
+          : requestedRole === 'ADMIN'
+            ? existingRole
+            : requestedRole;
       const field = isFieldRole({ role: effectiveRole });
       const nextInput: UserEditFormInput = {
         ...userForm,
@@ -287,33 +309,97 @@ export function AdminEditModal({
         <form onSubmit={(e) => void handleSubmit(e)} noValidate className="p-6 space-y-4">
           {(target.type === 'user' || target.type === 'invite') && (
             <>
-              <div>
-                <label
-                  htmlFor="edit-user-name"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Full Name
-                </label>
-                <input
-                  id="edit-user-name"
-                  type="text"
-                  maxLength={FIELD_LIMITS.name}
-                  value={userForm.displayName}
-                  onChange={(e) => {
-                    setUserForm((prev) => ({ ...prev, displayName: e.target.value }));
-                    if (errors.displayName) {
-                      setErrors((prev) => ({ ...prev, displayName: '' }));
-                    }
-                  }}
-                  aria-invalid={Boolean(errors.displayName)}
-                  className={INPUT_CLASS}
-                />
-                {errors.displayName && (
-                  <p role="alert" className="mt-1 text-xs text-red-600">
-                    {errors.displayName}
-                  </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="edit-user-name"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Full Name
+                  </label>
+                  <input
+                    id="edit-user-name"
+                    type="text"
+                    maxLength={FIELD_LIMITS.name}
+                    value={userForm.displayName}
+                    onChange={(e) => {
+                      setUserForm((prev) => ({ ...prev, displayName: e.target.value }));
+                      if (errors.displayName) {
+                        setErrors((prev) => ({ ...prev, displayName: '' }));
+                      }
+                    }}
+                    aria-invalid={Boolean(errors.displayName)}
+                    className={INPUT_CLASS}
+                  />
+                  {errors.displayName && (
+                    <p role="alert" className="mt-1 text-xs text-red-600">
+                      {errors.displayName}
+                    </p>
+                  )}
+                </div>
+
+                {target.type === 'user' && (
+                  <div>
+                    <label
+                      htmlFor="edit-user-mobile"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Mobile Number
+                    </label>
+                    <input
+                      id="edit-user-mobile"
+                      type="tel"
+                      maxLength={20}
+                      value={userForm.mobile ?? ''}
+                      onChange={(e) => {
+                        setUserForm((prev) => ({ ...prev, mobile: e.target.value }));
+                        if (errors.mobile) {
+                          setErrors((prev) => ({ ...prev, mobile: '' }));
+                        }
+                      }}
+                      placeholder="e.g., 9876543210"
+                      aria-invalid={Boolean(errors.mobile)}
+                      className={INPUT_CLASS}
+                    />
+                    {errors.mobile && (
+                      <p role="alert" className="mt-1 text-xs text-red-600">
+                        {errors.mobile}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
+
+              {target.type === 'user' && (
+                <div>
+                  <label
+                    htmlFor="edit-user-contact-email"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    Email ID <span className="text-slate-400 font-normal">(profile data only — not used for login)</span>
+                  </label>
+                  <input
+                    id="edit-user-contact-email"
+                    type="email"
+                    maxLength={FIELD_LIMITS.email}
+                    value={userForm.contactEmail ?? ''}
+                    onChange={(e) => {
+                      setUserForm((prev) => ({ ...prev, contactEmail: e.target.value }));
+                      if (errors.contactEmail) {
+                        setErrors((prev) => ({ ...prev, contactEmail: '' }));
+                      }
+                    }}
+                    placeholder="e.g., user@sangampharmaceuticals.com"
+                    aria-invalid={Boolean(errors.contactEmail)}
+                    className={INPUT_CLASS}
+                  />
+                  {errors.contactEmail && (
+                    <p role="alert" className="mt-1 text-xs text-red-600">
+                      {errors.contactEmail}
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -323,33 +409,45 @@ export function AdminEditModal({
                   >
                     Role
                   </label>
-                  <select
-                    id="edit-user-role"
-                    value={normalizeUserRole(userForm.role)}
-                    disabled={target.type === 'user' && target.lockAccess}
-                    onChange={(e) => {
-                      const nextRole = e.target.value as UserRole;
-                      const field = isFieldRole({ role: nextRole });
-                      const excludeUid = target.type === 'user' ? target.user.uid : undefined;
-                      const nextManagers = getEligibleManagers(users, nextRole, excludeUid);
-                      const keepManager =
-                        field &&
-                        nextManagers.some((m) => m.uid === (userForm.managerId ?? ''));
-                      setUserForm((prev) => ({
-                        ...prev,
-                        role: nextRole,
-                        hqId: field ? prev.hqId : '',
-                        managerId: keepManager ? prev.managerId : '',
-                      }));
-                    }}
-                    className={INPUT_CLASS}
-                  >
-                    {CANONICAL_ROLES.map((r) => (
-                      <option key={r} value={r}>
-                        {r} — {ROLE_META[r].title}
-                      </option>
-                    ))}
-                  </select>
+                  {(() => {
+                    const isExistingAdmin =
+                      (target.type === 'user' && normalizeUserRole(target.user.role) === 'ADMIN') ||
+                      (target.type === 'invite' && normalizeUserRole(target.invite.role) === 'ADMIN');
+                    const roleLocked =
+                      isExistingAdmin || (target.type === 'user' && target.lockAccess);
+                    const roleOptions = isExistingAdmin
+                      ? (['ADMIN'] as const)
+                      : ASSIGNABLE_FIELD_ROLES;
+                    return (
+                      <select
+                        id="edit-user-role"
+                        value={normalizeUserRole(userForm.role)}
+                        disabled={roleLocked}
+                        onChange={(e) => {
+                          const nextRole = e.target.value as UserRole;
+                          const field = isFieldRole({ role: nextRole });
+                          const excludeUid = target.type === 'user' ? target.user.uid : undefined;
+                          const nextManagers = getEligibleManagers(users, nextRole, excludeUid);
+                          const keepManager =
+                            field &&
+                            nextManagers.some((m) => m.uid === (userForm.managerId ?? ''));
+                          setUserForm((prev) => ({
+                            ...prev,
+                            role: nextRole,
+                            hqId: field ? prev.hqId : '',
+                            managerId: keepManager ? prev.managerId : '',
+                          }));
+                        }}
+                        className={INPUT_CLASS}
+                      >
+                        {roleOptions.map((r) => (
+                          <option key={r} value={r}>
+                            {r} — {ROLE_META[r].title}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  })()}
                 </div>
 
                 <div>

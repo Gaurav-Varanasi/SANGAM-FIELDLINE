@@ -11,8 +11,10 @@ import {
   FileBarChart2,
   FileSpreadsheet,
   History,
+  KeyRound,
   LayoutGrid,
   LocateFixed,
+  MessageCircle,
   Package,
   Pencil,
   Plus,
@@ -28,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   AdminAuditLog,
+  CreatedUserCredentials,
   Dealer,
   EodAutoSyncConfig,
   EodSyncTarget,
@@ -39,9 +42,9 @@ import {
   Route,
   RouteFormInput,
   RouteStatus,
+  UserCreateFormInput,
   UserEditFormInput,
   UserInvite,
-  UserInviteFormInput,
   UserProfile,
   UserRole,
   Visit,
@@ -75,6 +78,14 @@ import { analyzeMonthlyArchiveCandidates } from '../utils/monthlyArchive';
 import { COMPANY_PROFILE } from '../data/companyProfile';
 import { CompanyLogo } from './CompanyLogo';
 import { AddUserModal } from './AddUserModal';
+import { ActivateLegacyUserModal } from './ActivateLegacyUserModal';
+import { RegeneratePasswordModal } from './RegeneratePasswordModal';
+import {
+  BulkCredentialsModal,
+  BulkCredentialsMode,
+  BulkCredentialsResult,
+  BulkPasswordStrategy,
+} from './BulkCredentialsModal';
 import { AdminEditModal, AdminEditTarget } from './AdminEditModal';
 import { AddressAutocompleteInput } from './AddressAutocompleteInput';
 import { SheetsSyncView } from './SheetsSyncView';
@@ -84,7 +95,7 @@ import { MonthlySummaryView } from './MonthlySummaryView';
 import { ProductsView } from './ProductsView';
 import { AdminRoleManagementView } from './AdminRoleManagementView';
 import {
-  CANONICAL_ROLES,
+  ASSIGNABLE_FIELD_ROLES,
   ROLE_META,
   formatRoleBadge,
   getEligibleManagers,
@@ -93,6 +104,14 @@ import {
 } from '../utils/roleHierarchy';
 import { SpreadsheetInfo } from '../services/googleSheetsService';
 import { SheetImportPreview } from '../utils/sheetsSync';
+import {
+  DEFAULT_ACTIVATION_PASSWORD,
+  buildCredentialsWhatsAppHref,
+  formatUserIdentifier,
+  getDisplayContactEmail,
+  getDisplayEmployeeId,
+  isLegacyGoogleUser,
+} from '../utils/employeeAuth';
 
 export type AdminTab =
   | 'home'
@@ -112,7 +131,8 @@ export type AdminTab =
 interface AdminConsoleViewProps {
   currentUserId: string;
   currentUserProfile: UserProfile;
-  primaryAdminEmail: string;
+  primaryAdminUid: string;
+  sessionIssuedPasswords?: Record<string, string>;
   todayIso: string;
   dailyVisitGoal: number;
   initialTab?: AdminTab;
@@ -166,7 +186,23 @@ interface AdminConsoleViewProps {
   onEditProduct: (product: Product) => void;
   onDeleteProduct: (product: Product) => Promise<void> | void;
   onMapProductDealers: (product: Product) => void;
-  onAddUser: (input: UserInviteFormInput) => Promise<void>;
+  onAddUser: (input: UserCreateFormInput) => Promise<CreatedUserCredentials>;
+  onActivateLegacyUser?: (
+    user: UserProfile,
+    input: { mobile: string; contactEmail: string; password: string }
+  ) => Promise<CreatedUserCredentials>;
+  onRegenerateUserPassword?: (
+    user: UserProfile,
+    input: { password: string; mobile?: string }
+  ) => Promise<CreatedUserCredentials>;
+  onBulkCredentials?: (options: {
+    mode: BulkCredentialsMode;
+    targetUsers: UserProfile[];
+    strategy: BulkPasswordStrategy;
+    sharedPassword: string;
+    onProgress: (completed: number, total: number, currentName: string) => void;
+  }) => Promise<BulkCredentialsResult>;
+  onQuickSaveUserMobile?: (uid: string, mobile: string) => Promise<void>;
   onEditUser: (user: UserProfile, input: UserEditFormInput) => Promise<void>;
   onEditInvite: (invite: UserInvite, input: UserEditFormInput) => Promise<void>;
   onEditHQ: (hq: HQ, input: HQFormInput) => Promise<void>;
@@ -182,6 +218,8 @@ interface AdminConsoleViewProps {
   onToggleInviteBlock: (invite: UserInvite) => Promise<void>;
   onDeleteInvite: (invite: UserInvite) => Promise<void>;
   onReassignRoute: (route: Route, newUserId: string) => Promise<void>;
+  onOpenNewDealer?: () => void;
+  onEditDealer?: (dealer: Dealer) => void;
   onReassignDealerRoute: (dealer: Dealer, newRouteId: string) => Promise<void>;
   onDeleteDealer: (dealer: Dealer) => Promise<void>;
   onDeleteVisit: (visitId: string) => Promise<void>;
@@ -222,7 +260,8 @@ const AUDIT_ACTION_META: Record<
 export function AdminConsoleView({
   currentUserId,
   currentUserProfile,
-  primaryAdminEmail,
+  primaryAdminUid,
+  sessionIssuedPasswords = {},
   todayIso,
   dailyVisitGoal,
   initialTab,
@@ -271,6 +310,10 @@ export function AdminConsoleView({
   onDeleteProduct,
   onMapProductDealers,
   onAddUser,
+  onActivateLegacyUser,
+  onRegenerateUserPassword,
+  onBulkCredentials,
+  onQuickSaveUserMobile,
   onEditUser,
   onEditInvite,
   onEditHQ,
@@ -286,6 +329,8 @@ export function AdminConsoleView({
   onToggleInviteBlock,
   onDeleteInvite,
   onReassignRoute,
+  onOpenNewDealer,
+  onEditDealer,
   onReassignDealerRoute,
   onDeleteDealer,
   onDeleteVisit,
@@ -308,6 +353,13 @@ export function AdminConsoleView({
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [confirmDeleteInviteId, setConfirmDeleteInviteId] = useState<string | null>(null);
   const [addUserModalOpen, setAddUserModalOpen] = useState(false);
+  const [activatingLegacyUser, setActivatingLegacyUser] =
+    useState<UserProfile | null>(null);
+  const [regeneratingUser, setRegeneratingUser] =
+    useState<UserProfile | null>(null);
+  const [bulkCredentialsMode, setBulkCredentialsMode] =
+    useState<BulkCredentialsMode | null>(null);
+  const [bulkTargetSnapshot, setBulkTargetSnapshot] = useState<UserProfile[]>([]);
   const [addHqModalOpen, setAddHqModalOpen] = useState(false);
   const [addRouteModalOpen, setAddRouteModalOpen] = useState(false);
   const [hqForm, setHqForm] = useState<HQFormInput>({
@@ -557,6 +609,30 @@ export function AdminConsoleView({
     [visits, dealers, users, products]
   );
 
+  const legacyUsers = useMemo(
+    () => users.filter((u) => isLegacyGoogleUser(u) && isFieldRole(u)),
+    [users]
+  );
+
+  const regeneratableUsers = useMemo(
+    () =>
+      users.filter(
+        (u) =>
+          !isLegacyGoogleUser(u) &&
+          isFieldRole(u) &&
+          u.uid !== currentUserId &&
+          (!primaryAdminUid || u.uid !== primaryAdminUid)
+      ),
+    [users, currentUserId, primaryAdminUid]
+  );
+
+  const openBulkCredentialsModal = (mode: BulkCredentialsMode) => {
+    const targets = mode === 'activate' ? legacyUsers : regeneratableUsers;
+    if (targets.length === 0) return;
+    setBulkTargetSnapshot(targets);
+    setBulkCredentialsMode(mode);
+  };
+
   const totalUsersAndInvites = users.length + pendingInvites.length;
 
   const adminNavGroups: Array<{
@@ -594,8 +670,12 @@ export function AdminConsoleView({
         {
           id: 'users',
           label: 'Users & Access',
-          description: 'Add colleagues, assign HQs, adjust roles, or block access.',
+          description: 'Add colleagues, activate logins, regenerate passwords, and share credentials on WhatsApp.',
           count: String(totalUsersAndInvites),
+          alertNote:
+            legacyUsers.length > 0
+              ? `${legacyUsers.length} pending login activation`
+              : undefined,
           icon: Users,
         },
         {
@@ -1081,7 +1161,7 @@ export function AdminConsoleView({
       {activeTab === 'roles' && (
         <AdminRoleManagementView
           currentUserId={currentUserId}
-          primaryAdminEmail={primaryAdminEmail}
+          primaryAdminUid={primaryAdminUid}
           users={users}
           pendingInvites={pendingInvites}
           onUpdateUserRole={onUpdateUserRole}
@@ -1097,9 +1177,19 @@ export function AdminConsoleView({
         <section aria-label="Users and access management" className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <p className="text-xs text-slate-500">
-              Pre-add colleagues by Google email, assign roles (MR, ASM, ZSM, ADMIN), map reporting managers and HQs, or block accounts.
+              Create authorized accounts with Admin-generated Employee IDs &amp; passwords, regenerate passwords, and send credentials on WhatsApp.
             </p>
-            <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+              {onBulkCredentials && regeneratableUsers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openBulkCredentialsModal('regenerate')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:border-slate-400 hover:text-slate-900 transition-colors whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Regenerate All Passwords</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveTab('roles')}
@@ -1119,6 +1209,29 @@ export function AdminConsoleView({
             </div>
           </div>
 
+          {legacyUsers.length > 0 && onBulkCredentials && (
+            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-amber-950">
+                  {legacyUsers.length} current user{legacyUsers.length === 1 ? '' : 's'} need Employee ID activation
+                </p>
+                <p className="mt-0.5 text-xs text-amber-800">
+                  Activate everyone in one click with the default password (
+                  <span className="font-mono font-semibold">{DEFAULT_ACTIVATION_PASSWORD}</span>
+                  ) or unique passwords, then send each user their credentials on WhatsApp.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => openBulkCredentialsModal('activate')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Activate All Current Users ({legacyUsers.length})</span>
+              </button>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse" data-testid="admin-users-table">
               <thead>
@@ -1136,17 +1249,41 @@ export function AdminConsoleView({
               <tbody className="divide-y divide-slate-100 text-sm">
                 {userSummaries.map(
                   ({ user, routeCount, dealerCount, visitCount, totalOrderValue }) => {
-                    const isPrimaryOwner =
-                      user.email.toLowerCase() === primaryAdminEmail.toLowerCase();
+                    const isPrimaryOwner = Boolean(
+                      primaryAdminUid && user.uid === primaryAdminUid
+                    );
                     const isSelf = user.uid === currentUserId;
                     const lockRole = isPrimaryOwner || isSelf;
                     const blocked = !isPrimaryOwner && isUserBlocked(user);
                     const canonicalRole = normalizeUserRole(user.role);
+                    const isExistingAdmin = canonicalRole === 'ADMIN';
+                    const lockRoleSelect = lockRole || isExistingAdmin;
+                    const roleOptions = isExistingAdmin
+                      ? (['ADMIN'] as const)
+                      : ASSIGNABLE_FIELD_ROLES;
                     const eligibleManagers = getEligibleManagers(
                       users,
                       canonicalRole,
                       user.uid
                     );
+                    const empId = getDisplayEmployeeId(user);
+                    const contactEmail = getDisplayContactEmail(user);
+                    const isLegacy = isLegacyGoogleUser(user) && isFieldRole(user);
+                    const sessionPassword = sessionIssuedPasswords[user.uid];
+                    const whatsAppHref =
+                      user.mobile && empId && !isLegacy
+                        ? buildCredentialsWhatsAppHref({
+                            displayName: user.displayName,
+                            employeeId: empId,
+                            password: sessionPassword,
+                            mobile: user.mobile,
+                            role: canonicalRole,
+                            appUrl:
+                              typeof window !== 'undefined'
+                                ? window.location.origin
+                                : undefined,
+                          })
+                        : null;
                     return (
                       <tr
                         key={user.uid}
@@ -1163,7 +1300,14 @@ export function AdminConsoleView({
                               </span>
                             )}
                           </div>
-                          <div className="text-xs text-slate-500 mt-0.5">{user.email}</div>
+                          <div className="text-xs text-slate-500 mt-0.5 font-mono">
+                            {formatUserIdentifier(user)}
+                          </div>
+                          {contactEmail && (
+                            <div className="text-[11px] text-slate-400 mt-0.5 truncate max-w-[240px]">
+                              {contactEmail}
+                            </div>
+                          )}
                         </td>
 
                         <td className="py-3.5 px-3 align-middle whitespace-nowrap">
@@ -1180,13 +1324,13 @@ export function AdminConsoleView({
                           <select
                             aria-label={`Role for ${user.displayName}`}
                             value={canonicalRole}
-                            disabled={lockRole}
+                            disabled={lockRoleSelect}
                             onChange={(e) =>
                               void onUpdateUserRole(user, e.target.value as UserRole)
                             }
                             className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
                           >
-                            {CANONICAL_ROLES.map((r) => (
+                            {roleOptions.map((r) => (
                               <option key={r} value={r}>
                                 {r} — {ROLE_META[r].title}
                               </option>
@@ -1253,6 +1397,47 @@ export function AdminConsoleView({
 
                         <td className="py-3.5 pl-4 text-right align-middle whitespace-nowrap">
                           <div className="inline-flex items-center gap-2">
+                            {isLegacy && onActivateLegacyUser && (
+                              <button
+                                type="button"
+                                onClick={() => setActivatingLegacyUser(user)}
+                                aria-label={`Activate Employee ID login for ${user.displayName}`}
+                                title="Set Employee ID password & send on WhatsApp"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-amber-800 border border-amber-300 bg-amber-50/70 rounded-md hover:border-amber-500 hover:bg-amber-50 transition-colors"
+                              >
+                                <KeyRound className="w-3 h-3" aria-hidden="true" />
+                                <span>Activate Login</span>
+                              </button>
+                            )}
+                            {!isLegacy && !lockRoleSelect && isFieldRole(user) && onRegenerateUserPassword && (
+                              <button
+                                type="button"
+                                onClick={() => setRegeneratingUser(user)}
+                                aria-label={`Regenerate password for ${user.displayName}`}
+                                title="Regenerate Employee ID password & send on WhatsApp"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 bg-white rounded-md hover:border-slate-400 hover:text-slate-900 transition-colors"
+                              >
+                                <KeyRound className="w-3 h-3" aria-hidden="true" />
+                                <span>Reset Pass</span>
+                              </button>
+                            )}
+                            {whatsAppHref && (
+                              <a
+                                href={whatsAppHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`Send login details on WhatsApp to ${user.displayName}`}
+                                title={
+                                  sessionPassword
+                                    ? 'Send Employee ID & password on WhatsApp'
+                                    : 'Send Employee ID & login link on WhatsApp'
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 border border-emerald-200 bg-emerald-50/40 rounded-md hover:border-emerald-400 hover:bg-emerald-50 transition-colors"
+                              >
+                                <MessageCircle className="w-3 h-3" aria-hidden="true" />
+                                <span>WhatsApp</span>
+                              </a>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -1339,6 +1524,10 @@ export function AdminConsoleView({
                 {pendingInvites.map((invite) => {
                   const blocked = isUserBlocked(invite);
                   const canonicalRole = normalizeUserRole(invite.role);
+                  const isExistingAdmin = canonicalRole === 'ADMIN';
+                  const inviteRoleOptions = isExistingAdmin
+                    ? (['ADMIN'] as const)
+                    : ASSIGNABLE_FIELD_ROLES;
                   const eligibleManagers = getEligibleManagers(users, canonicalRole);
                   return (
                     <tr
@@ -1368,12 +1557,13 @@ export function AdminConsoleView({
                         <select
                           aria-label={`Role for invited user ${invite.displayName}`}
                           value={canonicalRole}
+                          disabled={isExistingAdmin}
                           onChange={(e) =>
                             void onUpdateInviteRole(invite, e.target.value as UserRole)
                           }
-                          className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none"
+                          className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
                         >
-                          {CANONICAL_ROLES.map((r) => (
+                          {inviteRoleOptions.map((r) => (
                             <option key={r} value={r}>
                               {r} — {ROLE_META[r].title}
                             </option>
@@ -1826,18 +2016,30 @@ export function AdminConsoleView({
               </select>
             </div>
 
-            <div className="relative sm:w-64">
-              <Search
-                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={dataSearch}
-                onChange={(e) => setDataSearch(e.target.value)}
-                placeholder={`Search ${dataEntity}...`}
-                className="w-full pl-8 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
-              />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative sm:w-64">
+                <Search
+                  className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={dataSearch}
+                  onChange={(e) => setDataSearch(e.target.value)}
+                  placeholder={`Search ${dataEntity}...`}
+                  className="w-full pl-8 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+                />
+              </div>
+              {dataEntity === 'dealers' && onOpenNewDealer && (
+                <button
+                  type="button"
+                  onClick={onOpenNewDealer}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Add Dealer</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1897,14 +2099,27 @@ export function AdminConsoleView({
                             {dealer.hqName || 'Unassigned HQ'}
                           </td>
                           <td className="py-3 pl-4 text-right align-middle">
-                            <button
-                              type="button"
-                              onClick={() => void onDeleteDealer(dealer)}
-                              aria-label={`Delete dealer ${dealer.name}`}
-                              className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {onEditDealer && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditDealer(dealer)}
+                                  aria-label={`Edit dealer ${dealer.name}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:border-slate-400 hover:text-slate-900 transition-colors"
+                                >
+                                  <Pencil className="w-3 h-3" aria-hidden="true" />
+                                  <span>Edit</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteDealer(dealer)}
+                                aria-label={`Delete dealer ${dealer.name}`}
+                                className="p-1.5 text-slate-400 hover:text-red-600 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2430,10 +2645,43 @@ export function AdminConsoleView({
         open={addUserModalOpen}
         hqs={hqs}
         existingUsers={users}
-        existingInvites={userInvites}
         onClose={() => setAddUserModalOpen(false)}
         onSubmit={onAddUser}
       />
+
+      {onActivateLegacyUser && (
+        <ActivateLegacyUserModal
+          user={activatingLegacyUser}
+          onClose={() => setActivatingLegacyUser(null)}
+          onActivate={onActivateLegacyUser}
+        />
+      )}
+
+      {onRegenerateUserPassword && (
+        <RegeneratePasswordModal
+          user={regeneratingUser}
+          onClose={() => setRegeneratingUser(null)}
+          onRegenerate={onRegenerateUserPassword}
+        />
+      )}
+
+      {onBulkCredentials && (
+        <BulkCredentialsModal
+          mode={bulkCredentialsMode}
+          targetUsers={bulkTargetSnapshot}
+          onClose={() => {
+            setBulkCredentialsMode(null);
+            setBulkTargetSnapshot([]);
+          }}
+          onExecute={(opts) =>
+            onBulkCredentials({
+              ...opts,
+              targetUsers: bulkTargetSnapshot,
+            })
+          }
+          onQuickSaveMobile={onQuickSaveUserMobile}
+        />
+      )}
 
       <AdminEditModal
         target={editTarget}
@@ -2707,7 +2955,7 @@ export function AdminConsoleView({
                   <option value="">Select salesperson...</option>
                   {assignableSalespeople.map((u) => (
                     <option key={u.uid} value={u.uid}>
-                      {u.displayName} ({u.email}){isUserBlocked(u) ? ' · Blocked' : ''}
+                      {u.displayName} ({getDisplayEmployeeId(u) || u.mobile || formatRoleBadge(u.role)}){isUserBlocked(u) ? ' · Blocked' : ''}
                     </option>
                   ))}
                 </select>

@@ -7,6 +7,7 @@ import {
   LocateFixed,
   LogOut,
   Map as MapIcon,
+  Pencil,
   Route as RouteIcon,
   Shield,
   Tags,
@@ -19,6 +20,10 @@ import {
   hasValidGpsCoords,
 } from '../utils/visitLogic';
 import { formatRoleBadge } from '../utils/roleHierarchy';
+import {
+  getDisplayContactEmail,
+  getDisplayEmployeeId,
+} from '../utils/employeeAuth';
 import { COMPANY_PROFILE } from '../data/companyProfile';
 import { CompanyLogo } from './CompanyLogo';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -43,6 +48,7 @@ interface SidebarProps {
   onOpenDailyRoute: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  onEditOwnProfile?: () => void;
   signingOut?: boolean;
   onSignOut: () => void;
 }
@@ -75,6 +81,7 @@ export function Sidebar({
   onOpenDailyRoute,
   mobileOpen,
   onCloseMobile,
+  onEditOwnProfile,
   signingOut = false,
   onSignOut,
 }: SidebarProps) {
@@ -192,24 +199,64 @@ export function Sidebar({
       </nav>
 
       <div className="shrink-0 px-4 py-3.5 border-t border-slate-200 space-y-2.5">
-        <div className="flex items-center gap-3 px-2">
+        <div className="flex items-start gap-2.5 px-2">
           <div
             aria-hidden="true"
-            className="w-8 h-8 rounded-full bg-slate-900 text-white font-display text-xs font-semibold flex items-center justify-center shrink-0"
+            className="w-8 h-8 rounded-full bg-slate-900 text-white font-display text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5"
           >
             {getInitials(profile.displayName)}
           </div>
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-slate-900 truncate">
-              {profile.displayName}
-            </p>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-1">
+              <p className="text-sm font-medium text-slate-900 truncate">
+                {profile.displayName}
+              </p>
+              {onEditOwnProfile && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCloseMobile();
+                    onEditOwnProfile();
+                  }}
+                  aria-label="Edit my profile email and mobile"
+                  title="Edit my email ID & mobile"
+                  className="p-1 text-slate-400 hover:text-slate-900 rounded shrink-0"
+                >
+                  <Pencil className="w-3 h-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500 truncate">
               <span className="font-mono font-semibold text-slate-700">
                 {formatRoleBadge(profile.role)}
               </span>
+              {getDisplayEmployeeId(profile) ? (
+                <>
+                  {' · '}
+                  <span className="font-mono text-slate-600">
+                    {getDisplayEmployeeId(profile)}
+                  </span>
+                </>
+              ) : null}
               {' · '}
               {profile.hqName || 'Unassigned HQ'}
             </p>
+            {getDisplayContactEmail(profile) ? (
+              <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                {getDisplayContactEmail(profile)}
+              </p>
+            ) : onEditOwnProfile ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onCloseMobile();
+                  onEditOwnProfile();
+                }}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2 mt-0.5"
+              >
+                + Add Email ID
+              </button>
+            ) : null}
           </div>
         </div>
 

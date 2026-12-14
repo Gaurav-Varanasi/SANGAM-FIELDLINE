@@ -12,6 +12,24 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Firebase Auth UID matching the document ID."
         },
+        "employeeId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9][A-Z0-9_\\-]{2,23}$",
+          "description": "Admin-generated Employee ID used to log in (e.g., EMP001)."
+        },
+        "mobile": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "User mobile number used for WhatsApp credential delivery and team contact."
+        },
+        "contactEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Optional email address stored as user profile data only (never used for sign-in)."
+        },
         "displayName": {
           "type": "string",
           "minLength": 1,
@@ -22,7 +40,7 @@
           "type": "string",
           "format": "email",
           "maxLength": 160,
-          "description": "Verified account email address."
+          "description": "Internal synthetic employee auth identifier (email-based login disabled)."
         },
         "hqId": {
           "type": "string",
@@ -909,16 +927,101 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AuthConfig": {
+      "title": "AuthConfig",
+      "description": "One-time immutable bootstrap lock recording the initial Admin Employee ID account.",
+      "type": "object",
+      "properties": {
+        "adminInitialized": {
+          "type": "boolean",
+          "description": "Always true once the primary Admin Employee ID account is initialized."
+        },
+        "primaryAdminUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the primary workspace Admin."
+        },
+        "primaryAdminEmployeeId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9][A-Z0-9_\\-]{2,23}$",
+          "description": "Employee ID of the primary workspace Admin."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "adminInitialized",
+        "primaryAdminUid",
+        "primaryAdminEmployeeId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EmployeeLoginDirectory": {
+      "title": "EmployeeLoginDirectory",
+      "description": "Non-PII lookup mapping an uppercase Employee ID to its active synthetic Firebase Auth login email revision so Admins can regenerate passwords and activate legacy users safely.",
+      "type": "object",
+      "properties": {
+        "employeeId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9][A-Z0-9_\\-]{2,23}$",
+          "description": "Uppercase Employee ID matching the document ID."
+        },
+        "authEmail": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9][a-z0-9_\\-]{2,23}(\\.r[0-9]{1,4})?@emp\\.sangamfieldline\\.app$",
+          "description": "Active synthetic Firebase Auth login identifier (no personal email or password)."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9999,
+          "description": "Monotonic credential revision incremented when password is regenerated."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "employeeId",
+        "authEmail",
+        "revision",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/system/{configId}": {
+      "schema": { "$ref": "#/entities/AuthConfig" },
+      "description": "One-time immutable bootstrap configuration preventing unauthorized Admin claims."
+    },
+    "/employeeLogins/{employeeId}": {
+      "schema": { "$ref": "#/entities/EmployeeLoginDirectory" },
+      "description": "Non-PII single-doc lookup mapping Employee ID to active synthetic auth email revision (list disabled, admin-only writes)."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Salesperson account profile with mapped HQ, Route IDs, role, and access status."
+      "description": "Admin-provisioned employee profiles with Employee ID, mobile number, mapped HQ, Route IDs, role, and access status."
     },
     "/userInvites/{inviteId}": {
       "schema": { "$ref": "#/entities/UserInvite" },
-      "description": "Admin pre-registered user accounts keyed deterministically by normalized email."
+      "description": "Legacy admin invite records (admin-only cleanup access)."
     },
     "/hqs/{hqId}": {
       "schema": { "$ref": "#/entities/HQ" },

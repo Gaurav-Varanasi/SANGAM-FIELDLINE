@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { GitBranch, ShieldCheck, UserPlus, Users } from 'lucide-react';
 import { CanonicalRole, UserInvite, UserProfile, UserRole } from '../types';
 import {
+  ASSIGNABLE_FIELD_ROLES,
   CANONICAL_ROLES,
   HierarchyTreeNode,
   ROLE_META,
@@ -14,10 +15,11 @@ import {
   normalizeUserRole,
 } from '../utils/roleHierarchy';
 import { isUserBlocked } from '../utils/visitLogic';
+import { formatUserIdentifier } from '../utils/employeeAuth';
 
 interface AdminRoleManagementViewProps {
   currentUserId: string;
-  primaryAdminEmail: string;
+  primaryAdminUid: string;
   users: UserProfile[];
   pendingInvites: UserInvite[];
   onUpdateUserRole: (user: UserProfile, role: UserRole) => Promise<void>;
@@ -61,7 +63,7 @@ function HierarchyNodeRow({
               )}
             </p>
             <p className="text-xs text-slate-500 truncate">
-              {node.user.email}
+              {formatUserIdentifier(node.user)}
               {node.user.hqName ? ` · ${node.user.hqName}` : ''}
             </p>
           </div>
@@ -88,7 +90,7 @@ function HierarchyNodeRow({
 
 export function AdminRoleManagementView({
   currentUserId,
-  primaryAdminEmail,
+  primaryAdminUid,
   users,
   pendingInvites,
   onUpdateUserRole,
@@ -280,10 +282,15 @@ export function AdminRoleManagementView({
             <tbody className="divide-y divide-slate-100 text-sm">
               {filteredUsers.map((user) => {
                 const canonical = normalizeUserRole(user.role);
-                const isPrimaryOwner =
-                  user.email.toLowerCase() === primaryAdminEmail.toLowerCase();
+                const isPrimaryOwner = Boolean(
+                  primaryAdminUid && user.uid === primaryAdminUid
+                );
                 const isSelf = user.uid === currentUserId;
-                const lockRole = isPrimaryOwner || isSelf;
+                const isExistingAdmin = canonical === 'ADMIN';
+                const lockRole = isPrimaryOwner || isSelf || isExistingAdmin;
+                const roleOptions = isExistingAdmin
+                  ? (['ADMIN'] as const)
+                  : ASSIGNABLE_FIELD_ROLES;
                 const eligibleManagers = getEligibleManagers(users, canonical, user.uid);
                 const directSubs = getDirectSubordinates(user.uid, users);
                 const allSubIds = getSubordinateIds(user.uid, users);
@@ -300,7 +307,7 @@ export function AdminRoleManagementView({
                         )}
                       </p>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        {user.email}
+                        {formatUserIdentifier(user)}
                         {user.hqName ? ` · ${user.hqName}` : ''}
                       </p>
                     </td>
@@ -315,7 +322,7 @@ export function AdminRoleManagementView({
                         }
                         className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
                       >
-                        {CANONICAL_ROLES.map((r) => (
+                        {roleOptions.map((r) => (
                           <option key={r} value={r}>
                             {r} — {ROLE_META[r].title}
                           </option>
@@ -370,6 +377,10 @@ export function AdminRoleManagementView({
 
               {filteredInvites.map((invite) => {
                 const canonical = normalizeUserRole(invite.role);
+                const isExistingAdmin = canonical === 'ADMIN';
+                const inviteRoleOptions = isExistingAdmin
+                  ? (['ADMIN'] as const)
+                  : ASSIGNABLE_FIELD_ROLES;
                 const eligibleManagers = getEligibleManagers(users, canonical);
                 return (
                   <tr
@@ -390,12 +401,13 @@ export function AdminRoleManagementView({
                       <select
                         aria-label={`Assign role for invited user ${invite.displayName}`}
                         value={canonical}
+                        disabled={isExistingAdmin}
                         onChange={(e) =>
                           void onUpdateInviteRole(invite, e.target.value as CanonicalRole)
                         }
-                        className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none"
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md focus:border-slate-500 focus:outline-none disabled:bg-slate-50 disabled:text-slate-500"
                       >
-                        {CANONICAL_ROLES.map((r) => (
+                        {inviteRoleOptions.map((r) => (
                           <option key={r} value={r}>
                             {r} — {ROLE_META[r].title}
                           </option>
@@ -501,7 +513,9 @@ export function AdminRoleManagementView({
                           </span>
                           {user.displayName}
                         </p>
-                        <p className="text-[11px] text-slate-500">{user.email}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {formatUserIdentifier(user)}
+                        </p>
                       </div>
                       <select
                         aria-label={`Quick assign manager for ${user.displayName}`}

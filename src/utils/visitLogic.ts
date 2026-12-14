@@ -956,6 +956,26 @@ export function validateUserEditInput(
     errors.displayName = `Name must be ${FIELD_LIMITS.name} characters or fewer.`;
   }
 
+  if (typeof input.mobile === 'string' && input.mobile.trim().length > 0) {
+    const trimmedMobile = input.mobile.trim();
+    const digits = trimmedMobile.replace(/\D/g, '');
+    if (trimmedMobile.length > 20 || digits.length < 10 || digits.length > 15) {
+      errors.mobile =
+        'Enter a valid 10-digit mobile number (or include country code like +91).';
+    }
+  }
+
+  if (typeof input.contactEmail === 'string' && input.contactEmail.trim().length > 0) {
+    const trimmedEmail = input.contactEmail.trim().toLowerCase();
+    if (
+      trimmedEmail.length > FIELD_LIMITS.email ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail) ||
+      trimmedEmail.endsWith('@emp.sangamfieldline.app')
+    ) {
+      errors.contactEmail = 'Enter a valid email address (e.g., name@example.com).';
+    }
+  }
+
   if (!isValidUserRole(input.role)) {
     errors.role = 'Choose a valid role (MR, ASM, ZSM, or ADMIN).';
   }

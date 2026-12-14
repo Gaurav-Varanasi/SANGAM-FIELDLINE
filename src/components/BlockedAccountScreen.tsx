@@ -4,13 +4,13 @@ import { CompanyLogo } from './CompanyLogo';
 
 interface BlockedAccountScreenProps {
   displayName: string;
-  email: string;
+  identifier: string;
   onSignOut: () => void;
 }
 
 export function BlockedAccountScreen({
   displayName,
-  email,
+  identifier,
   onSignOut,
 }: BlockedAccountScreenProps) {
   return (
@@ -48,9 +48,9 @@ export function BlockedAccountScreen({
               Hi {displayName || 'there'}, your access to this field workspace has been
               suspended by an administrator.
             </p>
-            {email && (
+            {identifier && (
               <p className="font-mono text-xs text-slate-500 pt-1">
-                Signed in as {email}
+                Employee ID: {identifier}
               </p>
             )}
             <p className="text-xs text-slate-500 pt-1">

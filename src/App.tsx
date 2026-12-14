@@ -27,7 +27,9 @@ import {
   db,
   getWorkspaceAccessToken,
   handleFirestoreError,
-  signInWithGoogle,
+  provisionEmployeeAuthAccount,
+  signInAdminWithGoogle,
+  signInWithEmployeeId,
   signInWithGoogleWorkspace,
 } from './firebase';
 import { COMPANY_PROFILE } from './data/companyProfile';
@@ -35,6 +37,7 @@ import {
   AdminAuditAction,
   AdminAuditEntityType,
   AdminAuditLog,
+  CreatedUserCredentials,
   Dealer,
   DealerFormInput,
   EodAutoSyncConfig,
@@ -51,9 +54,9 @@ import {
   ProductFormInput,
   Route,
   RouteFormInput,
+  UserCreateFormInput,
   UserEditFormInput,
   UserInvite,
-  UserInviteFormInput,
   UserProfile,
   UserRole,
   UserStatus,
@@ -74,7 +77,6 @@ import {
   buildFieldChangeEntries,
   buildProductDealerMap,
   calculateTradePriceWithTax,
-  emailToInviteId,
   enrichDealers,
   filterDealers,
   filterPendingInvites,
@@ -102,6 +104,7 @@ import {
 } from './utils/visitLogic';
 import {
   canEditVisitOrder,
+  canManageDealer,
   canScheduleVisitFor,
   canSelectRoute,
   computeCascadeSupervisorUpdates,
@@ -109,21 +112,77 @@ import {
   formatRoleBadge,
   formatRoleLabel,
   getAccessibleUsers,
+  getDealerAssignableRoutes,
   getEligibleManagers,
   getSelectableRoutesForUser,
   isAdminRole,
   isFieldRole,
+  isSupervisorRole,
   isValidUserRole,
   normalizeUserRole,
+  resolveDealerOwnerForRoute,
 } from './utils/roleHierarchy';
+
+function mapDealerDoc(id: string, data: Record<string, unknown>): Dealer {
+  const rawLat = typeof data.latitude === 'number' ? data.latitude : null;
+  const rawLng = typeof data.longitude === 'number' ? data.longitude : null;
+  const validGps = hasValidGpsCoords(rawLat, rawLng);
+  return {
+    id,
+    code: String(data.code ?? ''),
+    name: String(data.name ?? ''),
+    contactName: String(data.contactName ?? ''),
+    phone: String(data.phone ?? ''),
+    email: String(data.email ?? ''),
+    city: String(data.city ?? ''),
+    address: String(data.address ?? ''),
+    latitude: validGps ? rawLat : null,
+    longitude: validGps ? rawLng : null,
+    routeId: String(data.routeId ?? ''),
+    routeName: String(data.routeName ?? ''),
+    hqId: String(data.hqId ?? ''),
+    hqName: String(data.hqName ?? ''),
+    tier:
+      data.tier === 'Platinum' || data.tier === 'Gold' ? data.tier : 'Standard',
+    creditStatus: data.creditStatus === 'Review' ? 'Review' : 'Good',
+    visitCadenceDays: Number(data.visitCadenceDays ?? 14),
+    productIds: sanitizeProductIds(data.productIds),
+    notes: String(data.notes ?? ''),
+    ownerId: String(data.ownerId ?? ''),
+  };
+}
 import { LoginScreen } from './components/LoginScreen';
+import { AdminLoginPage } from './components/AdminLoginPage';
+import {
+  authEmailToEmployeeId,
+  detectAdminPortalFromLocation,
+  generateNextEmployeeId,
+  generateTemporaryPassword,
+  getDisplayContactEmail,
+  getDisplayEmployeeId,
+  isEmployeeAuthEmail,
+  isWorkspaceOwnerAdminEmail,
+  mapEmployeeAuthError,
+  normalizeContactEmail,
+  normalizeEmployeeId,
+  normalizeMobileInput,
+  parseAuthEmailRevision,
+  planMissingEmployeeIdBackfill,
+  resolveRemappedUid,
+} from './utils/employeeAuth';
 import { BlockedAccountScreen } from './components/BlockedAccountScreen';
+import { SelfProfileModal } from './components/SelfProfileModal';
 import { Sidebar } from './components/Sidebar';
 import { OverviewView } from './components/OverviewView';
 import { VisitsView } from './components/VisitsView';
 import { DealersView } from './components/DealersView';
 import { FollowUpsView } from './components/FollowUpsView';
 import { AdminConsoleView, AdminTab } from './components/AdminConsoleView';
+import {
+  BulkCredentialsMode,
+  BulkCredentialsResult,
+  BulkPasswordStrategy,
+} from './components/BulkCredentialsModal';
 import { VisitModal, VisitModalMode } from './components/VisitModal';
 import { CompleteVisitModal } from './components/CompleteVisitModal';
 import { DealerModal } from './components/DealerModal';
@@ -171,8 +230,6 @@ import {
 } from './utils/monthlyArchive';
 import { GMP_QUOTA_EVENT } from './utils/mapsHelpers';
 
-const ADMIN_EMAIL = 'gaurav.vns90@gmail.com';
-
 const SECTION_LABELS: Record<NavSection, string> = {
   overview: 'Dashboard',
   visits: 'Visits',
@@ -203,10 +260,16 @@ function mapUserProfileDoc(
   const rawLat = typeof data.lastKnownLat === 'number' ? data.lastKnownLat : null;
   const rawLng = typeof data.lastKnownLng === 'number' ? data.lastKnownLng : null;
   const validGps = hasValidGpsCoords(rawLat, rawLng);
+  const rawEmail = String(data.email ?? '');
+  const resolvedEmpId = String(data.employeeId ?? '').trim();
+  const storedContactEmail = normalizeContactEmail(String(data.contactEmail ?? ''));
   return {
     uid: String(data.uid ?? uidFallback),
+    employeeId: resolvedEmpId,
+    mobile: String(data.mobile ?? ''),
+    contactEmail: storedContactEmail,
     displayName: String(data.displayName ?? ''),
-    email: String(data.email ?? ''),
+    email: rawEmail,
     hqId: String(data.hqId ?? ''),
     hqName: String(data.hqName ?? ''),
     assignedRouteIds: Array.isArray(data.assignedRouteIds)
@@ -238,8 +301,19 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authGoogleBusy, setAuthGoogleBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authPortal, setAuthPortal] = useState<'employee' | 'admin'>(() =>
+    typeof window !== 'undefined' && detectAdminPortalFromLocation(window.location)
+      ? 'admin'
+      : 'employee'
+  );
   const [bootstrapReady, setBootstrapReady] = useState(false);
+  const [primaryAdminUid, setPrimaryAdminUid] = useState<string>('');
+  const [sessionIssuedPasswords, setSessionIssuedPasswords] = useState<
+    Record<string, string>
+  >({});
+  const loginIntentRef = useRef<'employee' | 'admin' | null>(null);
   const [fatalError, setFatalError] = useState<Error | null>(null);
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -249,7 +323,8 @@ export default function App() {
   const [hqs, setHqs] = useState<HQ[]>([]);
   const [assignedSharedHq, setAssignedSharedHq] = useState<HQ | null>(null);
   const [routes, setRoutes] = useState<Route[]>([]);
-  const [dealers, setDealers] = useState<Dealer[]>([]);
+  const [ownerDealers, setOwnerDealers] = useState<Dealer[]>([]);
+  const [routeMappedDealers, setRouteMappedDealers] = useState<Dealer[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [visits, setVisits] = useState<Visit[]>([]);
   const [followUps, setFollowUps] = useState<FollowUp[]>([]);
@@ -294,6 +369,8 @@ export default function App() {
   const [confirmedOrder, setConfirmedOrder] =
     useState<OrderConfirmationData | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [selfProfileModalOpen, setSelfProfileModalOpen] = useState(false);
+  const backfilledUserKeysRef = useRef<Set<string>>(new Set());
   const [signingOut, setSigningOut] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hasSheetsToken, setHasSheetsToken] = useState(false);
@@ -330,15 +407,13 @@ export default function App() {
   }
 
   const isPrimaryAdmin = Boolean(
-    authUser?.emailVerified &&
-      authUser.email?.toLowerCase() === ADMIN_EMAIL
+    authUser && primaryAdminUid && authUser.uid === primaryAdminUid
   );
   const isBlocked = !isPrimaryAdmin && isUserBlocked(profile);
   const isAdmin =
-    isPrimaryAdmin ||
-    Boolean(authUser?.emailVerified && isAdminRole(profile) && !isBlocked);
+    isPrimaryAdmin || Boolean(authUser && isAdminRole(profile) && !isBlocked);
 
-  // 1. Auth listener (clears in-memory OAuth access token on sign-out)
+  // 1. Auth listener (clears in-memory OAuth access token & session passwords on sign-out)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
@@ -349,6 +424,8 @@ export default function App() {
         setLinkedSheet(null);
         setLastSyncedAt(null);
         setBootstrapReady(false);
+        setPrimaryAdminUid('');
+        setSessionIssuedPasswords({});
         setProfile(null);
         setAllUsers([]);
         setSubordinateUsers([]);
@@ -360,7 +437,8 @@ export default function App() {
         setDailyRouteModalOpen(false);
         setDailyRouteDismissedDate(null);
         setConfirmedOrder(null);
-        setDealers([]);
+        setOwnerDealers([]);
+        setRouteMappedDealers([]);
         setProducts([]);
         setProductModalOpen(false);
         setEditingProduct(null);
@@ -375,6 +453,8 @@ export default function App() {
         setEodSyncRunning(false);
         setMonthlyArchiveConfig(DEFAULT_MONTHLY_ARCHIVE_CONFIG);
         setMonthlyArchiving(false);
+        setSelfProfileModalOpen(false);
+        backfilledUserKeysRef.current.clear();
         eodSyncInFlightRef.current = false;
         eodExcelDownloadedDateRef.current = null;
         eodSheetsPromptedDateRef.current = null;
@@ -400,123 +480,237 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // 2. First-login bootstrap: map user to HQ, Routes, and starter records in Firestore
+  // Sync separate Admin Login route (#/admin-login, /admin-login, or ?portal=admin)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncPortalFromUrl = () => {
+      setAuthPortal(
+        detectAdminPortalFromLocation(window.location) ? 'admin' : 'employee'
+      );
+    };
+    window.addEventListener('hashchange', syncPortalFromUrl);
+    window.addEventListener('popstate', syncPortalFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncPortalFromUrl);
+      window.removeEventListener('popstate', syncPortalFromUrl);
+    };
+  }, []);
+
+  const navigateAuthPortal = useCallback((nextPortal: 'employee' | 'admin') => {
+    setAuthError(null);
+    setAuthPortal(nextPortal);
+    if (typeof window === 'undefined') return;
+    if (nextPortal === 'admin') {
+      if (window.location.hash !== '#/admin-login') {
+        window.location.hash = '/admin-login';
+      }
+      return;
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('portal')?.toLowerCase() === 'admin') {
+        url.searchParams.delete('portal');
+      }
+      if (url.pathname.toLowerCase().replace(/\/+$/, '').endsWith('/admin-login')) {
+        url.pathname = url.pathname.replace(/\/admin-login\/?$/i, '/');
+      }
+      url.hash = '';
+      window.history.replaceState(null, '', `${url.pathname}${url.search}`);
+    } catch {
+      window.location.hash = '';
+    }
+  }, []);
+
+  // 2. Authorized gate:
+  //    - Employee Sign In: password-based Admin-issued Employee ID only
+  //    - Admin Login: database-verified Google Admin OR Admin Employee ID
   useEffect(() => {
     if (!authReady || !authUser) return;
     let cancelled = false;
 
-    const ensureUserProfile = async () => {
-      const userPath = `users/${authUser.uid}`;
-      try {
-        const userRef = doc(db, 'users', authUser.uid);
-        const snap = await getDoc(userRef);
-        if (!snap.exists()) {
-          const rawEmail = authUser.email || 'user@fieldline.app';
-          const normalizedAuthEmail = normalizeEmail(rawEmail);
-          let matchedInvite: {
-            displayName: string;
-            hqId: string;
-            hqName: string;
-            role: UserRole;
-            status: UserStatus;
-            managerId: string;
-            managerName: string;
-            supervisorIds: string[];
-          } | null = null;
+    const clearAdminLoginHash = () => {
+      if (typeof window === 'undefined') return;
+      if (detectAdminPortalFromLocation(window.location)) {
+        try {
+          const url = new URL(window.location.href);
+          if (url.searchParams.get('portal')?.toLowerCase() === 'admin') {
+            url.searchParams.delete('portal');
+          }
+          if (url.pathname.toLowerCase().replace(/\/+$/, '').endsWith('/admin-login')) {
+            url.pathname = url.pathname.replace(/\/admin-login\/?$/i, '/');
+          }
+          url.hash = '';
+          window.history.replaceState(null, '', `${url.pathname}${url.search}`);
+        } catch {
+          window.location.hash = '';
+        }
+      }
+    };
 
-          if (
-            authUser.emailVerified &&
-            normalizedAuthEmail.length >= 3 &&
-            normalizedAuthEmail.length <= FIELD_LIMITS.inviteEmail
-          ) {
-            try {
-              const inviteSnap = await getDoc(
-                doc(db, 'userInvites', emailToInviteId(normalizedAuthEmail))
-              );
-              if (inviteSnap.exists()) {
-                const invData = inviteSnap.data();
-                if (normalizeEmail(String(invData.email ?? '')) === normalizedAuthEmail) {
-                  matchedInvite = {
-                    displayName: String(invData.displayName ?? ''),
-                    hqId: String(invData.hqId ?? ''),
-                    hqName: String(invData.hqName ?? ''),
-                    role: isValidUserRole(invData.role)
-                      ? (invData.role as UserRole)
-                      : 'MR',
-                    status: invData.status === 'blocked' ? 'blocked' : 'active',
-                    managerId: String(invData.managerId ?? ''),
-                    managerName: String(invData.managerName ?? ''),
-                    supervisorIds: Array.isArray(invData.supervisorIds)
-                      ? invData.supervisorIds.map(String).slice(0, 5)
-                      : [],
-                  };
-                }
+    const verifyAuthorizedProfile = async () => {
+      const userPath = `users/${authUser.uid}`;
+      const intent = loginIntentRef.current;
+      loginIntentRef.current = null;
+      const isGoogleSession =
+        authUser.providerData.some((p) => p.providerId === 'google.com') ||
+        !isEmployeeAuthEmail(authUser.email);
+
+      try {
+        // Read primary Admin config if initialized
+        let resolvedPrimaryAdminUid = '';
+        try {
+          const authConfigSnap = await getDoc(doc(db, 'system', 'authConfig'));
+          if (authConfigSnap.exists()) {
+            const cfg = authConfigSnap.data();
+            if (typeof cfg.primaryAdminUid === 'string') {
+              resolvedPrimaryAdminUid = cfg.primaryAdminUid;
+              if (!cancelled) {
+                setPrimaryAdminUid(cfg.primaryAdminUid);
               }
-            } catch {
-              // No matching invite accessible; fall back to standard onboarding
             }
           }
-
-          const displayName = sanitizeText(
-            matchedInvite?.displayName ||
-              authUser.displayName ||
-              rawEmail.split('@')[0] ||
-              'Sales Representative',
-            FIELD_LIMITS.name
-          );
-          const email = sanitizeText(rawEmail, FIELD_LIMITS.email);
-          const initialRole: UserRole = isPrimaryAdmin
-            ? 'ADMIN'
-            : matchedInvite?.role ?? 'MR';
-          const initialStatus: UserStatus = isPrimaryAdmin
-            ? 'active'
-            : matchedInvite?.status ?? 'active';
-          const initialIsField = isFieldRole({ role: initialRole });
-          const initialHqId = initialIsField ? matchedInvite?.hqId ?? '' : '';
-          const initialHqName = initialIsField
-            ? sanitizeText(matchedInvite?.hqName ?? '', FIELD_LIMITS.name)
-            : '';
-          const initialManagerId = initialIsField ? matchedInvite?.managerId ?? '' : '';
-          const initialManagerName = initialIsField
-            ? sanitizeText(matchedInvite?.managerName ?? '', FIELD_LIMITS.name)
-            : '';
-          const initialSupervisorIds = initialIsField
-            ? (matchedInvite?.supervisorIds ?? []).slice(0, 5)
-            : [];
-
-          await setDoc(userRef, {
-            uid: authUser.uid,
-            displayName,
-            email,
-            hqId: initialHqId,
-            hqName: initialHqName,
-            assignedRouteIds: [],
-            role: initialRole,
-            status: initialStatus,
-            managerId: initialManagerId,
-            managerName: initialManagerName,
-            supervisorIds: initialSupervisorIds,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+        } catch {
+          // Ignore if authConfig is unavailable
         }
+
+        const userRef = doc(db, 'users', authUser.uid);
+
+        if (isGoogleSession) {
+          if (!authUser.email || !authUser.emailVerified) {
+            await signOut(auth);
+            if (!cancelled) {
+              setAuthPortal('admin');
+              setAuthError(
+                'Google Administrator sign-in requires a verified Google email address.'
+              );
+            }
+            return;
+          }
+
+          const snap = await getDoc(userRef);
+          if (snap.exists()) {
+            const data = snap.data();
+            const isDbAdmin =
+              isAdminRole({ role: data.role as UserRole | undefined }) &&
+              data.status !== 'blocked';
+            if (!isDbAdmin) {
+              await signOut(auth);
+              if (!cancelled) {
+                setAuthPortal('admin');
+                setAuthError(
+                  'Access denied. This Google account is not registered as an active Administrator in the database. Field staff must sign in with an Employee ID.'
+                );
+              }
+              return;
+            }
+          } else if (isWorkspaceOwnerAdminEmail(authUser.email)) {
+            const ownerEmail = authUser.email.trim().toLowerCase();
+            await setDoc(userRef, {
+              uid: authUser.uid,
+              employeeId: '',
+              mobile: '',
+              contactEmail: ownerEmail,
+              displayName: sanitizeText(
+                authUser.displayName || 'Administrator',
+                FIELD_LIMITS.name
+              ),
+              email: ownerEmail,
+              hqId: '',
+              hqName: '',
+              assignedRouteIds: [],
+              role: 'ADMIN',
+              status: 'active',
+              managerId: '',
+              managerName: '',
+              supervisorIds: [],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await signOut(auth);
+            if (!cancelled) {
+              setAuthPortal('admin');
+              setAuthError(
+                'Access denied. This Google account is not registered as an Administrator in the database.'
+              );
+            }
+            return;
+          }
+
+          if (!cancelled) {
+            clearAdminLoginHash();
+            setBootstrapReady(true);
+          }
+          return;
+        }
+
+        // Password-based Employee ID session
+        const snap = await getDoc(userRef);
+        if (!snap.exists()) {
+          await signOut(auth);
+          if (!cancelled) {
+            setAuthError(
+              'This account is not authorized to access the workspace. Contact your Administrator for an Employee ID and password.'
+            );
+          }
+          return;
+        }
+
+        if (intent === 'admin') {
+          const data = snap.data();
+          const isDbAdmin =
+            (Boolean(resolvedPrimaryAdminUid) &&
+              authUser.uid === resolvedPrimaryAdminUid) ||
+            (isAdminRole({ role: data.role as UserRole | undefined }) &&
+              data.status !== 'blocked');
+          if (!isDbAdmin) {
+            await signOut(auth);
+            if (!cancelled) {
+              setAuthPortal('admin');
+              setAuthError(
+                'This Employee ID does not have Administrator access. Please use Employee Sign In instead.'
+              );
+            }
+            return;
+          }
+        }
+
         if (!cancelled) {
+          clearAdminLoginHash();
           setBootstrapReady(true);
         }
       } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code ?? '')
+            : '';
+        if (isGoogleSession && code === 'permission-denied') {
+          try {
+            await signOut(auth);
+          } catch {
+            // Ignore sign-out cleanup error
+          }
+          if (!cancelled) {
+            setAuthPortal('admin');
+            setAuthError(
+              'Access denied. This Google account is not registered as an Administrator in the database.'
+            );
+          }
+          return;
+        }
         try {
-          handleFirestoreError(err, OperationType.WRITE, userPath);
+          handleFirestoreError(err, OperationType.GET, userPath);
         } catch (wrapped) {
           if (!cancelled) setFatalError(wrapped as Error);
         }
       }
     };
 
-    void ensureUserProfile();
+    void verifyAuthorizedProfile();
     return () => {
       cancelled = true;
     };
-  }, [authReady, authUser, isPrimaryAdmin]);
+  }, [authReady, authUser]);
 
   // 3a. Current user profile listener (independent of isAdmin/isBlocked so status changes apply live)
   useEffect(() => {
@@ -600,6 +794,8 @@ export default function App() {
     const uid = authUser.uid;
     const directMap = new Map<string, UserProfile>();
     const chainMap = new Map<string, UserProfile>();
+    const indirectBuckets = new Map<string, Map<string, UserProfile>>();
+    const indirectUnsubs = new Map<string, () => void>();
 
     const syncMerged = () => {
       const merged = new Map<string, UserProfile>();
@@ -609,7 +805,47 @@ export default function App() {
       for (const [k, v] of chainMap) {
         if (k !== uid) merged.set(k, v);
       }
+      for (const bucket of indirectBuckets.values()) {
+        for (const [k, v] of bucket) {
+          if (k !== uid && !merged.has(k)) merged.set(k, v);
+        }
+      }
       setSubordinateUsers(Array.from(merged.values()));
+    };
+
+    const syncIndirectListeners = () => {
+      const nextParentUids = new Set<string>();
+      for (const [subUid, subUser] of directMap) {
+        if (subUid !== uid && isSupervisorRole(subUser)) {
+          nextParentUids.add(subUid);
+        }
+      }
+      for (const [existingUid, unsub] of indirectUnsubs) {
+        if (!nextParentUids.has(existingUid)) {
+          unsub();
+          indirectUnsubs.delete(existingUid);
+          indirectBuckets.delete(existingUid);
+        }
+      }
+      for (const parentUid of nextParentUids) {
+        if (indirectUnsubs.has(parentUid)) continue;
+        const unsub = onSnapshot(
+          query(collection(db, 'users'), where('managerId', '==', parentUid)),
+          (snap) => {
+            const bucket = new Map<string, UserProfile>();
+            for (const d of snap.docs) {
+              bucket.set(d.id, mapUserProfileDoc(d.id, d.data() as Record<string, unknown>));
+            }
+            indirectBuckets.set(parentUid, bucket);
+            syncMerged();
+          },
+          () => {
+            indirectBuckets.delete(parentUid);
+            syncMerged();
+          }
+        );
+        indirectUnsubs.set(parentUid, unsub);
+      }
     };
 
     const unsubDirect = onSnapshot(
@@ -619,10 +855,12 @@ export default function App() {
         for (const d of snap.docs) {
           directMap.set(d.id, mapUserProfileDoc(d.id, d.data() as Record<string, unknown>));
         }
+        syncIndirectListeners();
         syncMerged();
       },
       () => {
         directMap.clear();
+        syncIndirectListeners();
         syncMerged();
       }
     );
@@ -645,6 +883,9 @@ export default function App() {
     return () => {
       unsubDirect();
       unsubChain();
+      for (const unsub of indirectUnsubs.values()) {
+        unsub();
+      }
     };
   }, [authReady, authUser, bootstrapReady, profile?.uid, isBlocked, isAdmin]);
 
@@ -675,7 +916,8 @@ export default function App() {
         setUserInvites([]);
         setHqs([]);
         setRoutes([]);
-        setDealers([]);
+        setOwnerDealers([]);
+        setRouteMappedDealers([]);
         setVisits([]);
         setFollowUps([]);
         setAuditLogs([]);
@@ -808,35 +1050,6 @@ export default function App() {
       ownerId: String(data.ownerId ?? ''),
     });
 
-    const mapDealerDoc = (id: string, data: Record<string, unknown>): Dealer => {
-      const rawLat = typeof data.latitude === 'number' ? data.latitude : null;
-      const rawLng = typeof data.longitude === 'number' ? data.longitude : null;
-      const validGps = hasValidGpsCoords(rawLat, rawLng);
-      return {
-        id,
-        code: String(data.code ?? ''),
-        name: String(data.name ?? ''),
-        contactName: String(data.contactName ?? ''),
-        phone: String(data.phone ?? ''),
-        email: String(data.email ?? ''),
-        city: String(data.city ?? ''),
-        address: String(data.address ?? ''),
-        latitude: validGps ? rawLat : null,
-        longitude: validGps ? rawLng : null,
-        routeId: String(data.routeId ?? ''),
-        routeName: String(data.routeName ?? ''),
-        hqId: String(data.hqId ?? ''),
-        hqName: String(data.hqName ?? ''),
-        tier:
-          data.tier === 'Platinum' || data.tier === 'Gold' ? data.tier : 'Standard',
-        creditStatus: data.creditStatus === 'Review' ? 'Review' : 'Good',
-        visitCadenceDays: Number(data.visitCadenceDays ?? 14),
-        productIds: sanitizeProductIds(data.productIds),
-        notes: String(data.notes ?? ''),
-        ownerId: String(data.ownerId ?? ''),
-      };
-    };
-
     const mapVisitDoc = (id: string, data: Record<string, unknown>): Visit => ({
       id,
       dealerId: String(data.dealerId ?? ''),
@@ -921,6 +1134,80 @@ export default function App() {
       };
     };
 
+    const subscribeRoutesForMembers = (): (() => void) => {
+      const buckets = new Map<string, Route[]>();
+      const unsubs: Array<() => void> = [];
+      let assignedLoaded = false;
+      let ownedLoaded = false;
+      const flush = () => {
+        const deduped = new Map<string, Route>();
+        for (const list of buckets.values()) {
+          for (const item of list) {
+            deduped.set(item.id, item);
+          }
+        }
+        setRoutes(Array.from(deduped.values()));
+      };
+      for (const memberUid of memberUids) {
+        const assignedKey = `assigned:${memberUid}`;
+        const ownerKey = `owner:${memberUid}`;
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'routes'), where('assignedUserId', '==', memberUid)),
+            (snap) => {
+              buckets.set(
+                assignedKey,
+                snap.docs.map((d) =>
+                  mapRouteDoc(d.id, d.data() as Record<string, unknown>)
+                )
+              );
+              flush();
+              if (memberUid === uid) {
+                assignedLoaded = true;
+                if (assignedLoaded && ownedLoaded) setRoutesLoaded(true);
+              }
+            },
+            memberUid === uid
+              ? onErr(OperationType.LIST, 'routes')
+              : () => {
+                  buckets.delete(assignedKey);
+                  flush();
+                }
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, 'routes'), where('ownerId', '==', memberUid)),
+            (snap) => {
+              buckets.set(
+                ownerKey,
+                snap.docs.map((d) =>
+                  mapRouteDoc(d.id, d.data() as Record<string, unknown>)
+                )
+              );
+              flush();
+              if (memberUid === uid) {
+                ownedLoaded = true;
+                if (assignedLoaded && ownedLoaded) setRoutesLoaded(true);
+              }
+            },
+            memberUid === uid
+              ? () => {
+                  ownedLoaded = true;
+                  if (assignedLoaded && ownedLoaded) setRoutesLoaded(true);
+                }
+              : () => {
+                  buckets.delete(ownerKey);
+                  flush();
+                }
+          )
+        );
+      }
+      return () => {
+        for (const u of unsubs) u();
+      };
+    };
+
     const unsubRoutes = isAdmin
       ? onSnapshot(
           collection(db, 'routes'),
@@ -934,19 +1221,13 @@ export default function App() {
           },
           onErr(OperationType.LIST, 'routes')
         )
-      : subscribePerMember(
-          'routes',
-          'assignedUserId',
-          mapRouteDoc,
-          setRoutes,
-          () => setRoutesLoaded(true)
-        );
+      : subscribeRoutesForMembers();
 
     const unsubDealers = isAdmin
       ? onSnapshot(
           collection(db, 'dealers'),
           (snap) => {
-            setDealers(
+            setOwnerDealers(
               snap.docs.map((d) =>
                 mapDealerDoc(d.id, d.data() as Record<string, unknown>)
               )
@@ -954,7 +1235,7 @@ export default function App() {
           },
           onErr(OperationType.LIST, 'dealers')
         )
-      : subscribePerMember('dealers', 'ownerId', mapDealerDoc, setDealers);
+      : subscribePerMember('dealers', 'ownerId', mapDealerDoc, setOwnerDealers);
 
     const productQuery = isAdmin
       ? query(collection(db, 'products'), limit(500))
@@ -1091,6 +1372,159 @@ export default function App() {
     nonAdminMemberKey,
   ]);
 
+  // 4b. Auto-assign sequential Employee IDs & preserve legacy Email IDs as contactEmail for all current users
+  useEffect(() => {
+    if (!isAdmin || !authReady || !bootstrapReady || allUsers.length === 0) return;
+
+    const plan = planMissingEmployeeIdBackfill(allUsers);
+    if (plan.length === 0) return;
+
+    const pending = plan.filter((item) => {
+      const key = `${item.uid}:${item.employeeId}:${item.contactEmail}`;
+      return !backfilledUserKeysRef.current.has(key);
+    });
+    if (pending.length === 0) return;
+
+    for (const item of pending) {
+      backfilledUserKeysRef.current.add(
+        `${item.uid}:${item.employeeId}:${item.contactEmail}`
+      );
+    }
+
+    let cancelled = false;
+    const runBackfill = async () => {
+      try {
+        const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+        for (const item of pending) {
+          ops.push((batch) => {
+            const payload: Record<string, unknown> = {
+              updatedAt: serverTimestamp(),
+            };
+            if (item.needsEmployeeId) {
+              payload.employeeId = item.employeeId;
+            }
+            if (item.needsContactEmail && item.contactEmail) {
+              payload.contactEmail = item.contactEmail;
+            }
+            batch.update(doc(db, 'users', item.uid), payload);
+          });
+        }
+        await commitBatchedUpdates(ops);
+        if (!cancelled) {
+          const empAssignedCount = pending.filter((p) => p.needsEmployeeId).length;
+          if (empAssignedCount > 0) {
+            setToastMessage(
+              `Auto-assigned Employee IDs for ${empAssignedCount} existing user${
+                empAssignedCount === 1 ? '' : 's'
+              }.`
+            );
+          }
+        }
+      } catch (err) {
+        // Release keys so a subsequent refresh can retry if transient
+        for (const item of pending) {
+          backfilledUserKeysRef.current.delete(
+            `${item.uid}:${item.employeeId}:${item.contactEmail}`
+          );
+        }
+        console.error('Employee ID auto-backfill failed:', err);
+      }
+    };
+
+    void runBackfill();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, authReady, bootstrapReady, allUsers]);
+
+  const accessibleRouteIdsKey = useMemo(() => {
+    if (isAdmin) return '';
+    return Array.from(new Set(routes.map((r) => r.id)))
+      .sort()
+      .join(',');
+  }, [isAdmin, routes]);
+
+  // 3d. Non-admin route-mapped dealers listener (ensures ZSM/ASM/MR can see & edit dealers
+  // mapped to their own or subordinates' routes even if dealer.ownerId was originally Admin)
+  useEffect(() => {
+    if (
+      !authReady ||
+      !authUser ||
+      !bootstrapReady ||
+      !profile ||
+      isBlocked ||
+      isAdmin ||
+      !accessibleRouteIdsKey
+    ) {
+      setRouteMappedDealers([]);
+      return;
+    }
+
+    const routeIds = accessibleRouteIdsKey.split(',').filter(Boolean).slice(0, 100);
+    if (routeIds.length === 0) {
+      setRouteMappedDealers([]);
+      return;
+    }
+
+    const buckets = new Map<string, Dealer[]>();
+    const unsubs: Array<() => void> = [];
+    const flush = () => {
+      const deduped = new Map<string, Dealer>();
+      for (const list of buckets.values()) {
+        for (const item of list) {
+          deduped.set(item.id, item);
+        }
+      }
+      setRouteMappedDealers(Array.from(deduped.values()));
+    };
+
+    for (const routeId of routeIds) {
+      const unsub = onSnapshot(
+        query(collection(db, 'dealers'), where('routeId', '==', routeId)),
+        (snap) => {
+          buckets.set(
+            routeId,
+            snap.docs.map((d) =>
+              mapDealerDoc(d.id, d.data() as Record<string, unknown>)
+            )
+          );
+          flush();
+        },
+        () => {
+          buckets.delete(routeId);
+          flush();
+        }
+      );
+      unsubs.push(unsub);
+    }
+
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, [
+    authReady,
+    authUser,
+    bootstrapReady,
+    profile?.uid,
+    isBlocked,
+    isAdmin,
+    accessibleRouteIdsKey,
+  ]);
+
+  const dealers = useMemo(() => {
+    if (isAdmin) return ownerDealers;
+    const merged = new Map<string, Dealer>();
+    for (const d of ownerDealers) {
+      merged.set(d.id, d);
+    }
+    for (const d of routeMappedDealers) {
+      if (!merged.has(d.id)) {
+        merged.set(d.id, d);
+      }
+    }
+    return Array.from(merged.values());
+  }, [isAdmin, ownerDealers, routeMappedDealers]);
+
   useEffect(() => {
     const handleQuotaExceeded = () => {
       setMapsQuotaExceeded(true);
@@ -1153,6 +1587,16 @@ export default function App() {
     [profile, routes, accessibleUsers, isAdmin]
   );
 
+  const dealerAssignableRoutes = useMemo(
+    () => getDealerAssignableRoutes(profile, routes, accessibleUsers, isAdmin),
+    [profile, routes, accessibleUsers, isAdmin]
+  );
+
+  const accessibleRouteIdSet = useMemo(
+    () => new Set(dealerAssignableRoutes.map((r) => r.id)),
+    [dealerAssignableRoutes]
+  );
+
   const scopedRoutes = useMemo(
     () =>
       effectiveScope === 'all'
@@ -1161,6 +1605,11 @@ export default function App() {
             (r) => r.ownerId === effectiveScope || r.assignedUserId === effectiveScope
           ),
     [routes, effectiveScope]
+  );
+
+  const scopedRouteIdSet = useMemo(
+    () => new Set(scopedRoutes.map((r) => r.id)),
+    [scopedRoutes]
   );
 
   const activeDailyRoute = useMemo(
@@ -1181,10 +1630,14 @@ export default function App() {
     [profile, isAdmin, routesLoaded, selectableRoutes, todayIso, dailyRouteDismissedDate]
   );
 
-  const scopedDealers = useMemo(
-    () => filterRecordsByOwner(dealers, effectiveScope),
-    [dealers, effectiveScope]
-  );
+  const scopedDealers = useMemo(() => {
+    if (effectiveScope === 'all') return dealers;
+    return dealers.filter(
+      (d) =>
+        d.ownerId === effectiveScope ||
+        (Boolean(d.routeId) && scopedRouteIdSet.has(d.routeId))
+    );
+  }, [dealers, effectiveScope, scopedRouteIdSet]);
 
   const scopedVisits = useMemo(
     () => filterRecordsByOwner(visits, effectiveScope),
@@ -1269,42 +1722,45 @@ export default function App() {
     [enrichedDealers, selectedDealerId]
   );
 
-  const handleSignIn = async () => {
+  const handleEmployeeSignIn = async (employeeId: string, password: string) => {
     setAuthBusy(true);
     setAuthError(null);
+    loginIntentRef.current = 'employee';
     try {
-      await signInWithGoogle();
+      await signInWithEmployeeId(employeeId, password);
     } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code ?? '')
-          : '';
-      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
-      if (
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/cancelled-popup-request' ||
-        msg.includes('popup-closed-by-user')
-      ) {
-        return;
-      }
-      if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
-        setAuthError(
-          'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.'
-        );
-      } else if (
-        code === 'auth/unauthorized-domain' ||
-        msg.includes('unauthorized-domain')
-      ) {
-        setAuthError(
-          'This domain is not yet authorized for Google sign-in. Open the app from its preview URL or add this domain in Firebase Auth settings.'
-        );
-      } else if (code === 'auth/network-request-failed') {
-        setAuthError('Network error while signing in. Check your connection and try again.');
-      } else {
-        setAuthError(msg);
-      }
+      loginIntentRef.current = null;
+      setAuthError(mapEmployeeAuthError(err));
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleAdminEmployeeSignIn = async (employeeId: string, password: string) => {
+    setAuthBusy(true);
+    setAuthError(null);
+    loginIntentRef.current = 'admin';
+    try {
+      await signInWithEmployeeId(employeeId, password);
+    } catch (err) {
+      loginIntentRef.current = null;
+      setAuthError(mapEmployeeAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminGoogleSignIn = async () => {
+    setAuthGoogleBusy(true);
+    setAuthError(null);
+    loginIntentRef.current = 'admin';
+    try {
+      await signInAdminWithGoogle();
+    } catch (err) {
+      loginIntentRef.current = null;
+      setAuthError(mapEmployeeAuthError(err));
+    } finally {
+      setAuthGoogleBusy(false);
     }
   };
 
@@ -1730,11 +2186,19 @@ export default function App() {
       .slice(0, AUDIT_LIMITS.maxChanges);
     const actorName =
       sanitizeText(
-        profile?.displayName || authUser.displayName || authUser.email || 'Admin',
+        profile?.displayName ||
+          getDisplayEmployeeId(profile) ||
+          authEmailToEmployeeId(authUser.email) ||
+          'Admin',
         FIELD_LIMITS.name
       ) || 'Admin';
-    const actorEmail =
-      sanitizeText(profile?.email || authUser.email || 'admin@fieldline.app', FIELD_LIMITS.email);
+    const actorEmail = sanitizeText(
+      getDisplayEmployeeId(profile) ||
+        profile?.email ||
+        authUser.email ||
+        'ADMIN',
+      FIELD_LIMITS.email
+    );
 
     try {
       await setDoc(doc(db, 'adminAuditLogs', logId), {
@@ -1885,9 +2349,20 @@ export default function App() {
     if (!isAdmin) return;
     const isLocked =
       targetUser.uid === authUser?.uid ||
-      targetUser.email.toLowerCase() === ADMIN_EMAIL;
+      Boolean(primaryAdminUid && targetUser.uid === primaryAdminUid);
     const nextName = sanitizeText(input.displayName, FIELD_LIMITS.name);
-    const nextRole: UserRole = isLocked ? targetUser.role : input.role;
+    const nextMobile = normalizeMobileInput(
+      input.mobile !== undefined ? input.mobile : targetUser.mobile ?? ''
+    );
+    const prevContactEmail = getDisplayContactEmail(targetUser);
+    const nextContactEmail = normalizeContactEmail(
+      input.contactEmail !== undefined ? input.contactEmail : prevContactEmail
+    );
+    const targetIsAdmin = !isFieldRole(targetUser);
+    const nextRole: UserRole =
+      isLocked || targetIsAdmin || !isFieldRole({ role: input.role })
+        ? targetUser.role
+        : input.role;
     const nextIsField = isFieldRole({ role: nextRole });
     const currentStatus: UserStatus = isUserBlocked(targetUser) ? 'blocked' : 'active';
     const nextStatus: UserStatus = isLocked ? currentStatus : input.status;
@@ -1914,6 +2389,16 @@ export default function App() {
 
     const diff = buildFieldChangeEntries([
       { label: 'Name', before: targetUser.displayName, after: nextName },
+      {
+        label: 'Mobile',
+        before: targetUser.mobile || 'Not set',
+        after: nextMobile || 'Not set',
+      },
+      {
+        label: 'Email ID',
+        before: prevContactEmail || 'Not set',
+        after: nextContactEmail || 'Not set',
+      },
       { label: 'Role', before: roleLabel(targetUser.role), after: roleLabel(nextRole) },
       { label: 'HQ', before: targetUser.hqName, after: nextHqName },
       {
@@ -1939,6 +2424,8 @@ export default function App() {
         (batch) => {
           batch.update(doc(db, 'users', targetUser.uid), {
             displayName: nextName,
+            mobile: nextMobile,
+            contactEmail: nextContactEmail,
             role: nextRole,
             hqId: nextHqId,
             hqName: nextHqName,
@@ -2034,7 +2521,9 @@ export default function App() {
   ) => {
     if (!isAdmin) return;
     const nextName = sanitizeText(input.displayName, FIELD_LIMITS.name);
-    const nextRole: UserRole = input.role;
+    const inviteIsAdmin = !isFieldRole(invite);
+    const nextRole: UserRole =
+      inviteIsAdmin || !isFieldRole({ role: input.role }) ? invite.role : input.role;
     const nextIsField = isFieldRole({ role: nextRole });
     const currentStatus: UserStatus = isUserBlocked(invite) ? 'blocked' : 'active';
     const nextStatus: UserStatus = input.status;
@@ -2307,7 +2796,16 @@ export default function App() {
   };
 
   const handleAdminUpdateUserRole = async (targetUser: UserProfile, role: UserRole) => {
-    if (!isAdmin || normalizeUserRole(targetUser.role) === normalizeUserRole(role)) return;
+    if (
+      !isAdmin ||
+      targetUser.uid === authUser?.uid ||
+      Boolean(primaryAdminUid && targetUser.uid === primaryAdminUid) ||
+      !isFieldRole(targetUser) ||
+      !isFieldRole({ role }) ||
+      normalizeUserRole(targetUser.role) === normalizeUserRole(role)
+    ) {
+      return;
+    }
     const path = `users/${targetUser.uid}`;
     const nextIsField = isFieldRole({ role });
     const clearsHq = !nextIsField && (Boolean(targetUser.hqId) || Boolean(targetUser.hqName));
@@ -3162,11 +3660,23 @@ export default function App() {
     }
   };
 
-  const handleAdminAddUser = async (input: UserInviteFormInput) => {
-    if (!isAdmin || !authUser) return;
-    const email = normalizeEmail(input.email).slice(0, FIELD_LIMITS.inviteEmail);
-    const inviteId = emailToInviteId(email);
-    const nextIsField = isFieldRole({ role: input.role });
+  const handleAdminAddUser = async (
+    input: UserCreateFormInput
+  ): Promise<CreatedUserCredentials> => {
+    if (!isAdmin || !authUser) {
+      throw new Error('Only an Administrator can create employee accounts.');
+    }
+    if (!isFieldRole({ role: input.role })) {
+      throw new Error(
+        'Adding new Administrator accounts is disabled. Choose MR, ASM, or ZSM.'
+      );
+    }
+    // Always auto-assign the next unique sequential Employee ID for every future user
+    const normalizedEmpId = generateNextEmployeeId(allUsers);
+    const normalizedMobile = normalizeMobileInput(input.mobile);
+    const normalizedContactEmail = normalizeContactEmail(input.contactEmail);
+    const safeName = sanitizeText(input.displayName, FIELD_LIMITS.name);
+    const nextIsField = true;
     const targetHq =
       nextIsField && input.hqId
         ? hqs.find((h) => h.id === input.hqId)
@@ -3180,49 +3690,638 @@ export default function App() {
     const nextSupervisorIds = validatedMgr.managerId
       ? computeSupervisorIds(null, validatedMgr.managerId, allUsers)
       : [];
-    const safeName = sanitizeText(input.displayName, FIELD_LIMITS.name);
-    const path = `userInvites/${inviteId}`;
+
+    const safeHqName = nextIsField
+      ? sanitizeText(targetHq?.name ?? '', FIELD_LIMITS.name)
+      : '';
+    let provisioned: { uid: string; authEmail: string; revision: number };
+    let firestoreCreateError: unknown = null;
+    let createdPath = 'users';
     try {
-      await setDoc(doc(db, 'userInvites', inviteId), {
-        email,
-        displayName: safeName,
-        hqId: nextIsField ? targetHq?.id ?? '' : '',
-        hqName: nextIsField
-          ? sanitizeText(targetHq?.name ?? '', FIELD_LIMITS.name)
-          : '',
-        role: input.role,
-        status: 'active',
-        managerId: validatedMgr.managerId,
-        managerName: validatedMgr.managerName,
-        supervisorIds: nextSupervisorIds,
-        invitedBy: authUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await recordAdminAuditLog({
-        entityType: 'invite',
-        entityId: inviteId,
-        entityName: safeName,
-        action: 'create',
-        summary: `Added ${safeName} (${email}) as ${roleLabel(input.role)}`,
-        changes: [
-          `Email: ${email}`,
-          `Role: ${roleLabel(input.role)}`,
-          `HQ: ${
-            nextIsField
-              ? targetHq?.name || 'Unassigned'
-              : 'Not applicable (Admin)'
-          }`,
-          ...(validatedMgr.managerName
-            ? [`Reports To: ${validatedMgr.managerName}`]
-            : []),
-        ],
-      });
-      setToastMessage(
-        `Added ${input.displayName.trim()} (${formatRoleBadge(input.role)}).`
+      provisioned = await provisionEmployeeAuthAccount(
+        normalizedEmpId,
+        input.password,
+        async (created) => {
+          createdPath = `users/${created.uid}`;
+          let userDocCreated = false;
+          try {
+            await setDoc(doc(db, 'users', created.uid), {
+              uid: created.uid,
+              employeeId: normalizedEmpId,
+              mobile: normalizedMobile,
+              contactEmail: normalizedContactEmail,
+              displayName: safeName,
+              email: created.authEmail,
+              hqId: nextIsField ? targetHq?.id ?? '' : '',
+              hqName: safeHqName,
+              assignedRouteIds: [],
+              role: input.role,
+              status: 'active',
+              managerId: validatedMgr.managerId,
+              managerName: validatedMgr.managerName,
+              supervisorIds: nextSupervisorIds,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            userDocCreated = true;
+            createdPath = `employeeLogins/${normalizedEmpId}`;
+            await setDoc(doc(db, 'employeeLogins', normalizedEmpId), {
+              employeeId: normalizedEmpId,
+              authEmail: created.authEmail,
+              revision: created.revision,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (fsErr) {
+            if (userDocCreated) {
+              try {
+                await deleteDoc(doc(db, 'users', created.uid));
+              } catch {
+                // Ignore rollback cleanup errors
+              }
+            }
+            firestoreCreateError = fsErr;
+            throw fsErr;
+          }
+        }
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      if (firestoreCreateError) {
+        handleFirestoreError(firestoreCreateError, OperationType.CREATE, createdPath);
+      }
+      throw new Error(mapEmployeeAuthError(err));
+    }
+
+    await recordAdminAuditLog({
+      entityType: 'user',
+      entityId: provisioned.uid,
+      entityName: safeName,
+      action: 'create',
+      summary: `Created employee ${safeName} (${normalizedEmpId}) as ${roleLabel(input.role)}`,
+      changes: [
+        `Employee ID: ${normalizedEmpId} (Auto-assigned)`,
+        `Mobile: ${normalizedMobile}`,
+        ...(normalizedContactEmail
+          ? [`Email ID: ${normalizedContactEmail}`]
+          : []),
+        `Role: ${roleLabel(input.role)}`,
+        `HQ: ${
+          nextIsField
+            ? targetHq?.name || 'Unassigned'
+            : 'Not applicable (Admin)'
+        }`,
+        ...(validatedMgr.managerName
+          ? [`Reports To: ${validatedMgr.managerName}`]
+          : []),
+      ],
+    });
+    setSessionIssuedPasswords((prev) => ({
+      ...prev,
+      [provisioned.uid]: input.password,
+    }));
+    setToastMessage(
+      `Created ${safeName} (${normalizedEmpId} · ${formatRoleBadge(input.role)}). Ready to share on WhatsApp.`
+    );
+    return {
+      uid: provisioned.uid,
+      employeeId: normalizedEmpId,
+      password: input.password,
+      displayName: safeName,
+      mobile: normalizedMobile,
+      contactEmail: normalizedContactEmail,
+      role: input.role,
+      hqName: safeHqName,
+    };
+  };
+
+  const handleUpdateSelfProfile = async (input: {
+    displayName: string;
+    mobile: string;
+    contactEmail: string;
+  }) => {
+    if (!profile) return;
+    const safeName = sanitizeText(input.displayName, FIELD_LIMITS.name);
+    const safeMobile = normalizeMobileInput(input.mobile);
+    const safeEmail = normalizeContactEmail(input.contactEmail);
+    const path = `users/${profile.uid}`;
+    try {
+      await updateDoc(doc(db, 'users', profile.uid), {
+        displayName: safeName,
+        mobile: safeMobile,
+        contactEmail: safeEmail,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Profile updated.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const rotateEmployeeCredentials = async (
+    targetUser: UserProfile,
+    input: {
+      password: string;
+      mobile?: string;
+      contactEmail?: string;
+      reason: 'activate' | 'regenerate';
+      silentToast?: boolean;
+    },
+    liveContext?: {
+      uidRemap: Map<string, string>;
+      usersSnapshot: UserProfile[];
+      hqsSnapshot: HQ[];
+      routesSnapshot: Route[];
+      dealersSnapshot: Dealer[];
+      visitsSnapshot: Visit[];
+      followUpsSnapshot: FollowUp[];
+    }
+  ): Promise<CreatedUserCredentials> => {
+    if (!isAdmin || !authUser) {
+      throw new Error('Only an Administrator can manage employee login credentials.');
+    }
+    const uidRemap = liveContext?.uidRemap ?? new Map<string, string>();
+    const usersSnapshot = liveContext?.usersSnapshot ?? allUsers;
+    const hqsSnapshot = liveContext?.hqsSnapshot ?? hqs;
+    const routesSnapshot = liveContext?.routesSnapshot ?? routes;
+    const dealersSnapshot = liveContext?.dealersSnapshot ?? dealers;
+    const visitsSnapshot = liveContext?.visitsSnapshot ?? visits;
+    const followUpsSnapshot = liveContext?.followUpsSnapshot ?? followUps;
+
+    const oldUid = resolveRemappedUid(targetUser.uid, uidRemap);
+    if (
+      oldUid === authUser.uid ||
+      Boolean(primaryAdminUid && oldUid === primaryAdminUid)
+    ) {
+      throw new Error('You cannot reset the active Primary Admin account from here.');
+    }
+
+    const latestUser =
+      usersSnapshot.find((u) => u.uid === oldUid) ?? targetUser;
+    const assignedEmpId =
+      getDisplayEmployeeId(latestUser) || generateNextEmployeeId(usersSnapshot);
+    const safeMobile = normalizeMobileInput(
+      input.mobile !== undefined ? input.mobile : latestUser.mobile ?? ''
+    );
+    const safeContactEmail = normalizeContactEmail(
+      input.contactEmail !== undefined
+        ? input.contactEmail
+        : getDisplayContactEmail(latestUser)
+    );
+    const safeName =
+      sanitizeText(latestUser.displayName, FIELD_LIMITS.name) || assignedEmpId;
+    const targetIsField = isFieldRole(latestUser);
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const safeHqId =
+      targetIsField && validIdRe.test(latestUser.hqId ?? '')
+        ? latestUser.hqId
+        : '';
+    const safeHqName = safeHqId
+      ? sanitizeText(latestUser.hqName ?? '', FIELD_LIMITS.name)
+      : '';
+    const safeAssignedRouteIds = targetIsField
+      ? (latestUser.assignedRouteIds ?? [])
+          .filter((id) => validIdRe.test(id))
+          .slice(0, FIELD_LIMITS.maxAssignedRoutes)
+      : [];
+
+    const remappedRawMgr = latestUser.managerId
+      ? resolveRemappedUid(latestUser.managerId, uidRemap)
+      : '';
+    const safeManagerId =
+      targetIsField && validIdRe.test(remappedRawMgr) && remappedRawMgr !== oldUid
+        ? remappedRawMgr
+        : '';
+    const safeManagerName = safeManagerId
+      ? sanitizeText(latestUser.managerName ?? '', FIELD_LIMITS.name)
+      : '';
+
+    const remappedSupervisorIds: string[] = [];
+    if (targetIsField) {
+      for (const rawSup of latestUser.supervisorIds ?? []) {
+        const mappedSup = resolveRemappedUid(rawSup, uidRemap);
+        if (
+          validIdRe.test(mappedSup) &&
+          mappedSup !== oldUid &&
+          !remappedSupervisorIds.includes(mappedSup)
+        ) {
+          remappedSupervisorIds.push(mappedSup);
+        }
+        if (remappedSupervisorIds.length >= 5) break;
+      }
+    }
+
+    // Determine next revision from /employeeLogins/{empId} and current user auth email
+    let currentRevision = isEmployeeAuthEmail(latestUser.email)
+      ? parseAuthEmailRevision(latestUser.email)
+      : -1;
+    try {
+      const dirSnap = await getDoc(doc(db, 'employeeLogins', assignedEmpId));
+      if (dirSnap.exists()) {
+        const data = dirSnap.data();
+        const dirRev =
+          typeof data?.revision === 'number'
+            ? data.revision
+            : typeof data?.authEmail === 'string'
+              ? parseAuthEmailRevision(data.authEmail)
+              : 0;
+        currentRevision = Math.max(currentRevision, dirRev);
+      }
+    } catch {
+      // Proceed with auto-stepping if directory doc cannot be read
+    }
+    const minRevision =
+      input.reason === 'regenerate'
+        ? Math.max(0, currentRevision) + 1
+        : currentRevision >= 0
+          ? currentRevision + 1
+          : 0;
+
+    // 1. Provision Auth + create users/{newUid} + update /employeeLogins/{empId} atomically
+    let provisioned: { uid: string; authEmail: string; revision: number };
+    let profileCreateErr: unknown = null;
+    let newPath = 'users';
+    try {
+      provisioned = await provisionEmployeeAuthAccount(
+        assignedEmpId,
+        input.password,
+        async (created) => {
+          newPath = `users/${created.uid}`;
+          let userDocCreated = false;
+          try {
+            await setDoc(doc(db, 'users', created.uid), {
+              uid: created.uid,
+              employeeId: assignedEmpId,
+              mobile: safeMobile,
+              contactEmail: safeContactEmail,
+              displayName: safeName,
+              email: created.authEmail,
+              hqId: safeHqId,
+              hqName: safeHqName,
+              assignedRouteIds: safeAssignedRouteIds,
+              role: latestUser.role,
+              status: latestUser.status === 'blocked' ? 'blocked' : 'active',
+              managerId: safeManagerId !== created.uid ? safeManagerId : '',
+              managerName: safeManagerId !== created.uid ? safeManagerName : '',
+              supervisorIds: remappedSupervisorIds.filter(
+                (id) => id !== created.uid
+              ),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            userDocCreated = true;
+            newPath = `employeeLogins/${assignedEmpId}`;
+            await setDoc(doc(db, 'employeeLogins', assignedEmpId), {
+              employeeId: assignedEmpId,
+              authEmail: created.authEmail,
+              revision: created.revision,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (fsErr) {
+            if (userDocCreated) {
+              try {
+                await deleteDoc(doc(db, 'users', created.uid));
+              } catch {
+                // Ignore rollback cleanup failure
+              }
+            }
+            profileCreateErr = fsErr;
+            throw fsErr;
+          }
+        },
+        { minRevision }
+      );
+    } catch (err) {
+      if (profileCreateErr) {
+        handleFirestoreError(profileCreateErr, OperationType.CREATE, newPath);
+      }
+      throw new Error(mapEmployeeAuthError(err));
+    }
+
+    const newUid = provisioned.uid;
+    let currentStepPath = `users/${oldUid}`;
+    let currentStepOp = OperationType.UPDATE;
+    try {
+      // 2. Migrate existing HQs, routes, dealers, visits, followUps, and subordinate links
+      const hqOps = hqsSnapshot
+        .filter((hq) => hq.ownerId === oldUid)
+        .map(
+          (hq) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.update(doc(db, 'hqs', hq.id), {
+              ownerId: newUid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        );
+      if (hqOps.length > 0) {
+        currentStepPath = 'hqs';
+        await commitBatchedUpdates(hqOps);
+      }
+
+      const routeOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      for (const route of routesSnapshot) {
+        const assignedMatches = targetIsField && route.assignedUserId === oldUid;
+        const ownerMatches = route.ownerId === oldUid;
+        if (assignedMatches || ownerMatches) {
+          routeOps.push((batch) => {
+            batch.update(doc(db, 'routes', route.id), {
+              ...(assignedMatches ? { assignedUserId: newUid } : {}),
+              ...(ownerMatches ? { ownerId: newUid } : {}),
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      if (routeOps.length > 0) {
+        currentStepPath = 'routes';
+        await commitBatchedUpdates(routeOps);
+      }
+
+      const dealerOps = dealersSnapshot
+        .filter((d) => d.ownerId === oldUid)
+        .map(
+          (dealer) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.update(doc(db, 'dealers', dealer.id), {
+              ownerId: newUid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        );
+      if (dealerOps.length > 0) {
+        currentStepPath = 'dealers';
+        await commitBatchedUpdates(dealerOps);
+      }
+
+      const visitOps = visitsSnapshot
+        .filter((v) => v.ownerId === oldUid)
+        .map(
+          (visit) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.update(doc(db, 'visits', visit.id), {
+              ownerId: newUid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        );
+      if (visitOps.length > 0) {
+        currentStepPath = 'visits';
+        await commitBatchedUpdates(visitOps);
+      }
+
+      const followUpOps = followUpsSnapshot
+        .filter((fu) => fu.ownerId === oldUid)
+        .map(
+          (fu) => (batch: ReturnType<typeof writeBatch>) => {
+            batch.update(doc(db, 'followUps', fu.id), {
+              ownerId: newUid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        );
+      if (followUpOps.length > 0) {
+        currentStepPath = 'followUps';
+        await commitBatchedUpdates(followUpOps);
+      }
+
+      const subordinateOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      for (const u of usersSnapshot) {
+        const liveSubUid = resolveRemappedUid(u.uid, uidRemap);
+        if (liveSubUid === oldUid || liveSubUid === newUid) continue;
+        const mgrMatches = u.managerId === oldUid;
+        const supMatches = (u.supervisorIds ?? []).includes(oldUid);
+        if (mgrMatches || supMatches) {
+          const nextManagerId = mgrMatches ? newUid : u.managerId ?? '';
+          const nextSupervisorIds = (u.supervisorIds ?? [])
+            .map((id) => (id === oldUid ? newUid : id))
+            .slice(0, 5);
+          subordinateOps.push((batch) => {
+            batch.update(doc(db, 'users', liveSubUid), {
+              managerId: nextManagerId,
+              supervisorIds: nextSupervisorIds,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
+      }
+      if (subordinateOps.length > 0) {
+        currentStepPath = 'users';
+        await commitBatchedUpdates(subordinateOps);
+      }
+
+      // 3. Remove the old user document so the previous Auth credential is immediately revoked
+      currentStepPath = `users/${oldUid}`;
+      currentStepOp = OperationType.DELETE;
+      await deleteDoc(doc(db, 'users', oldUid));
+
+      // Keep bulk liveContext synchronized for any remaining users in the batch
+      uidRemap.set(oldUid, newUid);
+      if (liveContext) {
+        liveContext.hqsSnapshot = liveContext.hqsSnapshot.map((hq) =>
+          hq.ownerId === oldUid ? { ...hq, ownerId: newUid } : hq
+        );
+        liveContext.routesSnapshot = liveContext.routesSnapshot.map((r) => ({
+          ...r,
+          assignedUserId:
+            targetIsField && r.assignedUserId === oldUid
+              ? newUid
+              : r.assignedUserId,
+          ownerId: r.ownerId === oldUid ? newUid : r.ownerId,
+        }));
+        liveContext.dealersSnapshot = liveContext.dealersSnapshot.map((d) =>
+          d.ownerId === oldUid ? { ...d, ownerId: newUid } : d
+        );
+        liveContext.visitsSnapshot = liveContext.visitsSnapshot.map((v) =>
+          v.ownerId === oldUid ? { ...v, ownerId: newUid } : v
+        );
+        liveContext.followUpsSnapshot = liveContext.followUpsSnapshot.map((fu) =>
+          fu.ownerId === oldUid ? { ...fu, ownerId: newUid } : fu
+        );
+        liveContext.usersSnapshot = liveContext.usersSnapshot.map((u) => {
+          if (u.uid === oldUid) {
+            return {
+              ...u,
+              uid: newUid,
+              employeeId: assignedEmpId,
+              email: provisioned.authEmail,
+              mobile: safeMobile,
+              contactEmail: safeContactEmail,
+              managerId: safeManagerId !== newUid ? safeManagerId : '',
+              supervisorIds: remappedSupervisorIds.filter((id) => id !== newUid),
+            };
+          }
+          const mgrMatches = u.managerId === oldUid;
+          const supMatches = (u.supervisorIds ?? []).includes(oldUid);
+          if (!mgrMatches && !supMatches) return u;
+          return {
+            ...u,
+            managerId: mgrMatches ? newUid : u.managerId,
+            supervisorIds: (u.supervisorIds ?? [])
+              .map((id) => (id === oldUid ? newUid : id))
+              .slice(0, 5),
+          };
+        });
+      }
+
+      if (adminScopeUserId === oldUid) {
+        setAdminScopeUserId(newUid);
+      }
+
+      await recordAdminAuditLog({
+        entityType: 'user',
+        entityId: newUid,
+        entityName: safeName,
+        action: 'update',
+        summary:
+          input.reason === 'activate'
+            ? `Activated Employee ID login (${assignedEmpId}) for existing user ${safeName}`
+            : `Regenerated Employee ID password (${assignedEmpId}) for ${safeName}`,
+        changes: [
+          `Employee ID: ${assignedEmpId}`,
+          ...(safeMobile ? [`Mobile: ${safeMobile}`] : []),
+          ...(safeContactEmail ? [`Email ID (data): ${safeContactEmail}`] : []),
+          `Role: ${roleLabel(latestUser.role)}`,
+        ],
+      });
+
+      setSessionIssuedPasswords((prev) => {
+        const next = { ...prev };
+        delete next[oldUid];
+        next[newUid] = input.password;
+        return next;
+      });
+
+      if (!input.silentToast) {
+        setToastMessage(
+          input.reason === 'activate'
+            ? `Activated ${safeName} (${assignedEmpId}). Ready to share on WhatsApp.`
+            : `Regenerated password for ${safeName} (${assignedEmpId}). Ready to share on WhatsApp.`
+        );
+      }
+
+      return {
+        uid: newUid,
+        employeeId: assignedEmpId,
+        password: input.password,
+        displayName: safeName,
+        mobile: safeMobile,
+        contactEmail: safeContactEmail,
+        role: latestUser.role,
+        hqName: safeHqName,
+      };
+    } catch (err) {
+      handleFirestoreError(err, currentStepOp, currentStepPath);
+      throw err;
+    }
+  };
+
+  const handleAdminActivateLegacyUser = async (
+    targetUser: UserProfile,
+    input: { mobile: string; contactEmail: string; password: string }
+  ): Promise<CreatedUserCredentials> => {
+    return rotateEmployeeCredentials(targetUser, {
+      password: input.password,
+      mobile: input.mobile,
+      contactEmail: input.contactEmail,
+      reason: 'activate',
+    });
+  };
+
+  const handleAdminRegenerateUserPassword = async (
+    targetUser: UserProfile,
+    input: { password: string; mobile?: string }
+  ): Promise<CreatedUserCredentials> => {
+    return rotateEmployeeCredentials(targetUser, {
+      password: input.password,
+      mobile: input.mobile,
+      reason: 'regenerate',
+    });
+  };
+
+  const handleAdminBulkCredentials = async (options: {
+    mode: BulkCredentialsMode;
+    targetUsers: UserProfile[];
+    strategy: BulkPasswordStrategy;
+    sharedPassword: string;
+    onProgress: (completed: number, total: number, currentName: string) => void;
+  }): Promise<BulkCredentialsResult> => {
+    const succeeded: CreatedUserCredentials[] = [];
+    const failed: Array<{ user: UserProfile; error: string }> = [];
+    const liveContext = {
+      uidRemap: new Map<string, string>(),
+      usersSnapshot: [...allUsers],
+      hqsSnapshot: [...hqs],
+      routesSnapshot: [...routes],
+      dealersSnapshot: [...dealers],
+      visitsSnapshot: [...visits],
+      followUpsSnapshot: [...followUps],
+    };
+
+    const total = options.targetUsers.length;
+    for (let i = 0; i < total; i++) {
+      const target = options.targetUsers[i];
+      options.onProgress(i, total, target.displayName);
+      const nextPassword =
+        options.strategy === 'default'
+          ? options.sharedPassword
+          : generateTemporaryPassword(10);
+      try {
+        const creds = await rotateEmployeeCredentials(
+          target,
+          {
+            password: nextPassword,
+            reason: options.mode,
+            silentToast: true,
+          },
+          liveContext
+        );
+        succeeded.push(creds);
+      } catch (err) {
+        let friendly =
+          options.mode === 'activate'
+            ? 'Unable to activate Employee ID login.'
+            : 'Unable to regenerate password.';
+        if (err instanceof Error && err.message) {
+          if (err.message.trim().startsWith('{')) {
+            try {
+              const parsed = JSON.parse(err.message) as {
+                error?: string;
+                path?: string;
+              };
+              friendly = parsed.error
+                ? `${parsed.error}${parsed.path ? ` (${parsed.path})` : ''}`
+                : friendly;
+            } catch {
+              friendly = err.message;
+            }
+          } else {
+            friendly = err.message;
+          }
+        }
+        failed.push({ user: target, error: friendly });
+      }
+      options.onProgress(i + 1, total, target.displayName);
+    }
+
+    if (succeeded.length > 0) {
+      setToastMessage(
+        options.mode === 'activate'
+          ? `Activated ${succeeded.length} user${succeeded.length === 1 ? '' : 's'}${failed.length > 0 ? ` (${failed.length} failed)` : ''}. Ready to share on WhatsApp.`
+          : `Regenerated passwords for ${succeeded.length} user${succeeded.length === 1 ? '' : 's'}${failed.length > 0 ? ` (${failed.length} failed)` : ''}. Ready to share on WhatsApp.`
+      );
+    }
+
+    return { succeeded, failed };
+  };
+
+  const handleAdminQuickSaveMobile = async (uid: string, mobile: string) => {
+    if (!isAdmin) return;
+    const normalizedMobile = normalizeMobileInput(mobile);
+    const path = `users/${uid}`;
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        mobile: normalizedMobile,
+        updatedAt: serverTimestamp(),
+      });
+      setToastMessage('Mobile number saved. Ready to send on WhatsApp.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
     }
   };
 
@@ -3230,7 +4329,7 @@ export default function App() {
     if (
       !isAdmin ||
       targetUser.uid === authUser?.uid ||
-      targetUser.email.toLowerCase() === ADMIN_EMAIL
+      Boolean(primaryAdminUid && targetUser.uid === primaryAdminUid)
     ) {
       return;
     }
@@ -3277,7 +4376,14 @@ export default function App() {
   };
 
   const handleAdminUpdateInviteRole = async (invite: UserInvite, role: UserRole) => {
-    if (!isAdmin || normalizeUserRole(invite.role) === normalizeUserRole(role)) return;
+    if (
+      !isAdmin ||
+      !isFieldRole(invite) ||
+      !isFieldRole({ role }) ||
+      normalizeUserRole(invite.role) === normalizeUserRole(role)
+    ) {
+      return;
+    }
     const path = `userInvites/${invite.id}`;
     const nextIsField = isFieldRole({ role });
     const clearsHq = !nextIsField && (Boolean(invite.hqId) || Boolean(invite.hqName));
@@ -3460,7 +4566,7 @@ export default function App() {
     if (
       !isAdmin ||
       targetUser.uid === authUser?.uid ||
-      targetUser.email.toLowerCase() === ADMIN_EMAIL
+      Boolean(primaryAdminUid && targetUser.uid === primaryAdminUid)
     ) {
       return;
     }
@@ -3484,16 +4590,25 @@ export default function App() {
       appendHierarchyCascadeOps(ops, remainingUsers, new Set([targetUser.uid]));
 
       await commitBatchedUpdates(ops);
+      const deletedEmpId = getDisplayEmployeeId(targetUser);
+      if (deletedEmpId) {
+        try {
+          await deleteDoc(doc(db, 'employeeLogins', deletedEmpId));
+        } catch {
+          // Ignore if directory entry did not exist
+        }
+      }
       if (adminScopeUserId === targetUser.uid) {
         setAdminScopeUserId('all');
       }
+      const empLabel = getDisplayEmployeeId(targetUser) || targetUser.displayName;
       await recordAdminAuditLog({
         entityType: 'user',
         entityId: targetUser.uid,
         entityName: targetUser.displayName,
         action: 'delete',
-        summary: `Removed user profile (${targetUser.email})`,
-        changes: [`Removed user (${targetUser.email})`],
+        summary: `Removed employee account (${empLabel})`,
+        changes: [`Removed user (${empLabel})`],
       });
       setToastMessage(`Removed ${targetUser.displayName} from workspace.`);
     } catch (err) {
@@ -4462,49 +5577,89 @@ export default function App() {
       return;
     }
 
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const safeRouteId =
+      route && validIdRe.test(route.id.trim()) ? route.id.trim() : '';
     const fallbackHq = resolveFallbackHq();
-    const assignedHqId = route ? route.hqId : fallbackHq.hqId;
+    const rawAssignedHqId = (route ? route.hqId : fallbackHq.hqId).trim();
+    const assignedHqId = validIdRe.test(rawAssignedHqId) ? rawAssignedHqId : '';
     const assignedHqName = route ? route.hqName : fallbackHq.hqName;
-    const resolvedOwnerId =
-      route?.assignedUserId &&
-      (isAdmin || accessibleUidSet.has(route.assignedUserId))
-        ? route.assignedUserId
-        : authUser.uid;
+    const resolvedOwnerId = resolveDealerOwnerForRoute({
+      actorUid: authUser.uid,
+      route,
+      accessibleUidSet,
+      isAdmin,
+    });
 
     const id = makeDocId('dlr');
-    const code = generateNextDealerCode(dealers);
+    const code = sanitizeText(generateNextDealerCode(dealers), FIELD_LIMITS.code);
+    const safeTier: Dealer['tier'] =
+      input.tier === 'Platinum' || input.tier === 'Gold' || input.tier === 'Standard'
+        ? input.tier
+        : 'Standard';
+    const safeCreditStatus: Dealer['creditStatus'] =
+      input.creditStatus === 'Review' ? 'Review' : 'Good';
+    const parsedCadence = Number(input.visitCadenceDays);
+    const safeCadence =
+      Number.isFinite(parsedCadence) && parsedCadence >= 1 && parsedCadence <= 180
+        ? Math.round(parsedCadence)
+        : 14;
     const gps = parseGpsCoordinatePair(input.latitude ?? '', input.longitude ?? '');
     const productIds = sanitizeProductIds(input.productIds ?? [], validProductIdSet);
     const path = `dealers/${id}`;
+    const payload = {
+      code,
+      name: sanitizeText(input.name, FIELD_LIMITS.dealerName),
+      contactName: sanitizeText(input.contactName, FIELD_LIMITS.contactName),
+      phone: sanitizeText(input.phone, FIELD_LIMITS.phone),
+      email: sanitizeText(input.email, FIELD_LIMITS.email),
+      city: sanitizeText(input.city, FIELD_LIMITS.city),
+      address: sanitizeText(input.address, FIELD_LIMITS.address),
+      latitude: gps.latitude,
+      longitude: gps.longitude,
+      routeId: safeRouteId,
+      routeName: sanitizeText(route?.name ?? 'Unassigned Route', FIELD_LIMITS.name),
+      hqId: assignedHqId,
+      hqName: sanitizeText(assignedHqName, FIELD_LIMITS.name),
+      tier: safeTier,
+      creditStatus: safeCreditStatus,
+      visitCadenceDays: safeCadence,
+      productIds,
+      notes: sanitizeText(input.notes, FIELD_LIMITS.notes),
+      ownerId: resolvedOwnerId,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
     try {
-      await setDoc(doc(db, 'dealers', id), {
-        code,
-        name: sanitizeText(input.name, FIELD_LIMITS.dealerName),
-        contactName: sanitizeText(input.contactName, FIELD_LIMITS.contactName),
-        phone: sanitizeText(input.phone, FIELD_LIMITS.phone),
-        email: sanitizeText(input.email, FIELD_LIMITS.email),
-        city: sanitizeText(input.city, FIELD_LIMITS.city),
-        address: sanitizeText(input.address, FIELD_LIMITS.address),
-        latitude: gps.latitude,
-        longitude: gps.longitude,
-        routeId: route?.id ?? '',
-        routeName: sanitizeText(route?.name ?? 'Unassigned Route', FIELD_LIMITS.name),
-        hqId: assignedHqId,
-        hqName: sanitizeText(assignedHqName, FIELD_LIMITS.name),
-        tier: input.tier,
-        creditStatus: input.creditStatus ?? 'Good',
-        visitCadenceDays: Number(input.visitCadenceDays),
-        productIds,
-        notes: sanitizeText(input.notes, FIELD_LIMITS.notes),
-        ownerId: resolvedOwnerId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'dealers', id), payload);
       setDealerModalOpen(false);
       setEditingDealer(null);
       setToastMessage(`Added ${input.name.trim()} (${code}).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      const ownerProfile = usersPoolById.get(resolvedOwnerId);
+      handleFirestoreError(err, OperationType.CREATE, path, {
+        actorRole: profile.role,
+        actorStatus: profile.status ?? 'active',
+        actorHqId: profile.hqId,
+        isAdmin,
+        routeId: safeRouteId,
+        routeAssignedUserId: route?.assignedUserId ?? '',
+        routeOwnerId: route?.ownerId ?? '',
+        routeHqId: route?.hqId ?? '',
+        resolvedOwnerId,
+        ownerInAccessibleSet: accessibleUidSet.has(resolvedOwnerId),
+        ownerManagerId: ownerProfile?.managerId ?? '',
+        ownerSupervisorIds: ownerProfile?.supervisorIds ?? [],
+        assignedHqId,
+        subordinateCount: subordinateUsers.length,
+        hasGps: gps.latitude !== null && gps.longitude !== null,
+        cadence: safeCadence,
+        productCount: productIds.length,
+        codeLen: code.length,
+        nameLen: payload.name.length,
+        contactLen: payload.contactName.length,
+        cityLen: payload.city.length,
+      });
     }
   };
 
@@ -4519,22 +5674,27 @@ export default function App() {
       return;
     }
 
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
     const fallbackHq = resolveFallbackHq();
-    const nextRouteId = route
-      ? route.id
+    const rawNextRouteId = route
+      ? route.id.trim()
       : trimmedRouteId === ''
         ? ''
-        : dealer.routeId;
+        : dealer.routeId.trim();
+    const nextRouteId = validIdRe.test(rawNextRouteId) ? rawNextRouteId : '';
     const nextRouteName = route
       ? sanitizeText(route.name, FIELD_LIMITS.name)
       : trimmedRouteId === ''
         ? 'Unassigned Route'
         : sanitizeText(dealer.routeName || 'Unassigned Route', FIELD_LIMITS.name);
-    const nextHqId = route
-      ? route.hqId
-      : trimmedRouteId === ''
-        ? fallbackHq.hqId
-        : dealer.hqId;
+    const rawNextHqId = (
+      route
+        ? route.hqId
+        : trimmedRouteId === ''
+          ? fallbackHq.hqId
+          : dealer.hqId
+    ).trim();
+    const nextHqId = validIdRe.test(rawNextHqId) ? rawNextHqId : '';
     const nextHqName = route
       ? sanitizeText(route.hqName, FIELD_LIMITS.name)
       : trimmedRouteId === ''
@@ -4548,19 +5708,31 @@ export default function App() {
     const nextCity = sanitizeText(input.city, FIELD_LIMITS.city);
     const nextAddress = sanitizeText(input.address, FIELD_LIMITS.address);
     const nextNotes = sanitizeText(input.notes, FIELD_LIMITS.notes);
-    const nextCreditStatus = input.creditStatus ?? dealer.creditStatus;
-    const nextCadence = Number(input.visitCadenceDays);
+    const nextTier: Dealer['tier'] =
+      input.tier === 'Platinum' || input.tier === 'Gold' || input.tier === 'Standard'
+        ? input.tier
+        : dealer.tier;
+    const nextCreditStatus: Dealer['creditStatus'] =
+      (input.creditStatus ?? dealer.creditStatus) === 'Review' ? 'Review' : 'Good';
+    const parsedCadence = Number(input.visitCadenceDays);
+    const nextCadence =
+      Number.isFinite(parsedCadence) && parsedCadence >= 1 && parsedCadence <= 180
+        ? Math.round(parsedCadence)
+        : dealer.visitCadenceDays || 14;
     const gps = parseGpsCoordinatePair(input.latitude ?? '', input.longitude ?? '');
     const nextProductIds = sanitizeProductIds(
       input.productIds ?? dealer.productIds ?? [],
       validProductIdSet
     );
     const prevProductIds = sanitizeProductIds(dealer.productIds ?? [], validProductIdSet);
-    const shouldReassignOwner =
-      Boolean(route?.assignedUserId) &&
-      (isAdmin ||
-        (hasSubordinates && accessibleUidSet.has(route!.assignedUserId))) &&
-      route!.assignedUserId !== dealer.ownerId;
+    const nextOwnerId = resolveDealerOwnerForRoute({
+      actorUid: authUser.uid,
+      route,
+      existingOwnerId: dealer.ownerId,
+      accessibleUidSet,
+      isAdmin,
+    });
+    const shouldUpdateOwner = nextOwnerId !== dealer.ownerId;
 
     const path = `dealers/${dealer.id}`;
     try {
@@ -4577,12 +5749,12 @@ export default function App() {
         routeName: nextRouteName,
         hqId: nextHqId,
         hqName: nextHqName,
-        tier: input.tier,
+        tier: nextTier,
         creditStatus: nextCreditStatus,
         visitCadenceDays: nextCadence,
         productIds: nextProductIds,
         notes: nextNotes,
-        ...(shouldReassignOwner ? { ownerId: route!.assignedUserId } : {}),
+        ...(shouldUpdateOwner ? { ownerId: nextOwnerId } : {}),
         updatedAt: serverTimestamp(),
       });
 
@@ -4594,7 +5766,7 @@ export default function App() {
           { label: 'City', before: dealer.city, after: nextCity },
           { label: 'Route', before: dealer.routeName, after: nextRouteName },
           { label: 'HQ', before: dealer.hqName, after: nextHqName },
-          { label: 'Tier', before: dealer.tier, after: input.tier },
+          { label: 'Tier', before: dealer.tier, after: nextTier },
           { label: 'Credit Status', before: dealer.creditStatus, after: nextCreditStatus },
           {
             label: 'Cadence',
@@ -4623,7 +5795,56 @@ export default function App() {
       setEditingDealer(null);
       setToastMessage(`Updated dealer ${nextName}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      const ownerProfile = usersPoolById.get(nextOwnerId);
+      let rawExistingMeta: Record<string, unknown> = {};
+      try {
+        const snap = await getDoc(doc(db, 'dealers', dealer.id));
+        if (snap.exists()) {
+          const raw = snap.data() as Record<string, unknown>;
+          rawExistingMeta = {
+            existingKeys: Object.keys(raw).sort(),
+            hasCreatedAt: 'createdAt' in raw,
+            createdAtType:
+              raw.createdAt && typeof raw.createdAt === 'object' && 'toMillis' in (raw.createdAt as object)
+                ? 'timestamp'
+                : typeof raw.createdAt,
+            existingCodeLen: typeof raw.code === 'string' ? raw.code.length : -1,
+          };
+        }
+      } catch {
+        // Ignore diagnostic lookup failure
+      }
+      handleFirestoreError(err, OperationType.UPDATE, path, {
+        actorRole: profile.role,
+        actorStatus: profile.status ?? 'active',
+        isAdmin,
+        prevOwnerId: dealer.ownerId,
+        nextOwnerId,
+        shouldUpdateOwner,
+        prevRouteId: dealer.routeId,
+        nextRouteId,
+        routeAssignedUserId: route?.assignedUserId ?? '',
+        routeOwnerId: route?.ownerId ?? '',
+        routeHqId: route?.hqId ?? '',
+        nextHqId,
+        ownerInAccessibleSet: accessibleUidSet.has(nextOwnerId),
+        ownerManagerId: ownerProfile?.managerId ?? '',
+        ownerSupervisorIds: ownerProfile?.supervisorIds ?? [],
+        subordinateCount: subordinateUsers.length,
+        nameLen: nextName.length,
+        contactLen: nextContact.length,
+        cityLen: nextCity.length,
+        phoneLen: nextPhone.length,
+        emailLen: nextEmail.length,
+        addressLen: nextAddress.length,
+        notesLen: nextNotes.length,
+        tier: nextTier,
+        creditStatus: nextCreditStatus,
+        cadence: nextCadence,
+        hasGps: gps.latitude !== null && gps.longitude !== null,
+        productCount: nextProductIds.length,
+        ...rawExistingMeta,
+      });
     }
   };
 
@@ -4632,12 +5853,29 @@ export default function App() {
     latitude: number | null,
     longitude: number | null
   ) => {
+    if (!authUser) return;
     const valid = hasValidGpsCoords(latitude, longitude);
+    const matchedRoute = dealer.routeId
+      ? routes.find((r) => r.id === dealer.routeId)
+      : undefined;
+    const normalizedOwnerId =
+      !isAdmin && !accessibleUidSet.has(dealer.ownerId)
+        ? resolveDealerOwnerForRoute({
+            actorUid: authUser.uid,
+            route: matchedRoute,
+            existingOwnerId: dealer.ownerId,
+            accessibleUidSet,
+            isAdmin,
+          })
+        : null;
     const path = `dealers/${dealer.id}`;
     try {
       await updateDoc(doc(db, 'dealers', dealer.id), {
         latitude: valid ? latitude : null,
         longitude: valid ? longitude : null,
+        ...(normalizedOwnerId && normalizedOwnerId !== dealer.ownerId
+          ? { ownerId: normalizedOwnerId }
+          : {}),
         updatedAt: serverTimestamp(),
       });
       setToastMessage(
@@ -4654,10 +5892,26 @@ export default function App() {
     if (!authUser) return;
     const nextProductIds = sanitizeProductIds(productIds, validProductIdSet);
     const prevProductIds = sanitizeProductIds(dealer.productIds ?? [], validProductIdSet);
+    const matchedRoute = dealer.routeId
+      ? routes.find((r) => r.id === dealer.routeId)
+      : undefined;
+    const normalizedOwnerId =
+      !isAdmin && !accessibleUidSet.has(dealer.ownerId)
+        ? resolveDealerOwnerForRoute({
+            actorUid: authUser.uid,
+            route: matchedRoute,
+            existingOwnerId: dealer.ownerId,
+            accessibleUidSet,
+            isAdmin,
+          })
+        : null;
     const path = `dealers/${dealer.id}`;
     try {
       await updateDoc(doc(db, 'dealers', dealer.id), {
         productIds: nextProductIds,
+        ...(normalizedOwnerId && normalizedOwnerId !== dealer.ownerId
+          ? { ownerId: normalizedOwnerId }
+          : {}),
         updatedAt: serverTimestamp(),
       });
       if (isAdmin && prevProductIds.join(',') !== nextProductIds.join(',')) {
@@ -4860,7 +6114,9 @@ export default function App() {
     const selectedSet = new Set(selectedDealerIds);
     const editableDealers = isAdmin
       ? scopedDealers
-      : scopedDealers.filter((d) => d.ownerId === authUser.uid);
+      : scopedDealers.filter((d) =>
+          canManageDealer(profile, d, routes, accessibleUsers, isAdmin)
+        );
 
     const updates: Array<{ dealer: Dealer; nextProductIds: string[] }> = [];
     for (const dealer of editableDealers) {
@@ -4902,8 +6158,24 @@ export default function App() {
         const slice = updates.slice(i, i + chunkSize);
         const batch = writeBatch(db);
         for (const item of slice) {
+          const matchedRoute = item.dealer.routeId
+            ? routes.find((r) => r.id === item.dealer.routeId)
+            : undefined;
+          const normalizedOwnerId =
+            !isAdmin && !accessibleUidSet.has(item.dealer.ownerId)
+              ? resolveDealerOwnerForRoute({
+                  actorUid: authUser.uid,
+                  route: matchedRoute,
+                  existingOwnerId: item.dealer.ownerId,
+                  accessibleUidSet,
+                  isAdmin,
+                })
+              : null;
           batch.update(doc(db, 'dealers', item.dealer.id), {
             productIds: item.nextProductIds,
+            ...(normalizedOwnerId && normalizedOwnerId !== item.dealer.ownerId
+              ? { ownerId: normalizedOwnerId }
+              : {}),
             updatedAt: serverTimestamp(),
           });
         }
@@ -5046,26 +6318,46 @@ export default function App() {
     return (
       <>
         {quotaBanner}
-        <LoginScreen
-          loading={authBusy}
-          error={authError}
-          onSignInWithGoogle={() => void handleSignIn()}
-        />
+        {authPortal === 'admin' ? (
+          <AdminLoginPage
+            loading={authBusy}
+            googleLoading={authGoogleBusy}
+            error={authError}
+            onSignInWithGoogle={handleAdminGoogleSignIn}
+            onSignInWithAdminId={handleAdminEmployeeSignIn}
+            onBackToEmployeeLogin={() => navigateAuthPortal('employee')}
+            onClearError={() => setAuthError(null)}
+          />
+        ) : (
+          <LoginScreen
+            loading={authBusy}
+            error={authError}
+            onSignInWithEmployeeId={handleEmployeeSignIn}
+            onOpenAdminLogin={() => navigateAuthPortal('admin')}
+            onClearError={() => setAuthError(null)}
+          />
+        )}
       </>
     );
   }
 
   if (!bootstrapReady || !profile) {
+    const pendingIdentifier =
+      authEmailToEmployeeId(authUser.email) || authUser.email || 'Account';
     return (
       <div className="min-h-screen bg-white flex flex-col">
         {quotaBanner}
         <div className="flex-1 flex items-center justify-center p-6">
           <div className="text-center space-y-3">
             <p className="font-display text-base font-semibold text-slate-900">
-              Syncing your HQ &amp; Routes
+              Verifying Account Authorization
             </p>
             <p className="text-xs text-slate-500">
-              Mapping {authUser.email} to Firestore workspace...
+              Loading workspace for{' '}
+              <span className="font-mono font-medium text-slate-700">
+                {pendingIdentifier}
+              </span>
+              ...
             </p>
             <button
               type="button"
@@ -5086,7 +6378,11 @@ export default function App() {
         {quotaBanner}
         <BlockedAccountScreen
           displayName={profile.displayName}
-          email={profile.email || authUser.email || ''}
+          identifier={
+            getDisplayEmployeeId(profile) ||
+            authEmailToEmployeeId(authUser.email) ||
+            profile.uid
+          }
           onSignOut={() => void handleSignOut()}
         />
       </>
@@ -5129,6 +6425,7 @@ export default function App() {
         dailyRoute={activeDailyRoute}
         hasAssignedRoutes={selectableRoutes.length > 0}
         onOpenDailyRoute={() => setDailyRouteModalOpen(true)}
+        onEditOwnProfile={() => setSelfProfileModalOpen(true)}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
         signingOut={signingOut}
@@ -5545,7 +6842,11 @@ export default function App() {
               dealers={
                 isAdmin
                   ? dealers
-                  : dealers.filter((d) => accessibleUidSet.has(d.ownerId))
+                  : dealers.filter(
+                      (d) =>
+                        accessibleUidSet.has(d.ownerId) ||
+                        (Boolean(d.routeId) && accessibleRouteIdSet.has(d.routeId))
+                    )
               }
               products={products}
               visits={
@@ -5563,7 +6864,8 @@ export default function App() {
             <AdminConsoleView
               currentUserId={profile.uid}
               currentUserProfile={profile}
-              primaryAdminEmail={ADMIN_EMAIL}
+              primaryAdminUid={primaryAdminUid}
+              sessionIssuedPasswords={sessionIssuedPasswords}
               todayIso={todayIso}
               dailyVisitGoal={dailyVisitGoal}
               initialTab={adminInitialTab}
@@ -5602,6 +6904,10 @@ export default function App() {
               onClearAllWorkspaceData={handleAdminClearAllWorkspaceData}
               onAddUser={handleAdminAddUser}
               onEditUser={handleAdminEditUser}
+              onActivateLegacyUser={handleAdminActivateLegacyUser}
+              onRegenerateUserPassword={handleAdminRegenerateUserPassword}
+              onBulkCredentials={handleAdminBulkCredentials}
+              onQuickSaveUserMobile={handleAdminQuickSaveMobile}
               onEditInvite={handleAdminEditInvite}
               onCreateHQ={handleCreateHQ}
               onEditHQ={handleAdminEditHQ}
@@ -5628,6 +6934,8 @@ export default function App() {
               onDeleteInvite={handleAdminDeleteInvite}
               onReassignRoute={handleAdminReassignRoute}
               onReassignDealerRoute={handleAdminReassignDealerRoute}
+              onOpenNewDealer={() => openNewDealerModal()}
+              onEditDealer={(dealer) => openEditDealerModal(dealer)}
               onDeleteDealer={handleDeleteDealer}
               onDeleteVisit={handleDeleteVisit}
               onInspectUserWorkspace={(uid) => {
@@ -5698,9 +7006,12 @@ export default function App() {
       <DealerModal
         open={dealerModalOpen}
         dealer={editingDealer}
-        routes={isAdmin ? routes : selectableRoutes}
+        routes={dealerAssignableRoutes}
         products={products}
         profileHqName={profile.hqName}
+        currentUserUid={profile.uid}
+        isAdmin={isAdmin}
+        isSupervisorOrAdmin={isAdmin || isSupervisorRole(profile)}
         onClose={() => {
           setDealerModalOpen(false);
           setEditingDealer(null);
@@ -5728,7 +7039,9 @@ export default function App() {
         dealers={
           isAdmin
             ? scopedDealers
-            : scopedDealers.filter((d) => d.ownerId === authUser.uid)
+            : scopedDealers.filter((d) =>
+                canManageDealer(profile, d, routes, accessibleUsers, isAdmin)
+              )
         }
         routes={isAdmin ? routes : scopedRoutes}
         saving={savingProductMapping}
@@ -5848,7 +7161,11 @@ export default function App() {
         dealers={
           isAdmin
             ? dealers
-            : dealers.filter((d) => accessibleUidSet.has(d.ownerId))
+            : dealers.filter(
+                (d) =>
+                  accessibleUidSet.has(d.ownerId) ||
+                  (Boolean(d.routeId) && accessibleRouteIdSet.has(d.routeId))
+              )
         }
         products={products}
         visits={
@@ -5867,6 +7184,13 @@ export default function App() {
         order={confirmedOrder}
         todayIso={todayIso}
         onClose={() => setConfirmedOrder(null)}
+      />
+
+      <SelfProfileModal
+        open={selfProfileModalOpen}
+        profile={profile}
+        onClose={() => setSelfProfileModalOpen(false)}
+        onSave={handleUpdateSelfProfile}
       />
 
       {logoutConfirmOpen && (
@@ -5896,7 +7220,11 @@ export default function App() {
                 <span className="font-medium text-slate-900">
                   {profile.displayName}
                 </span>{' '}
-                ({formatRoleBadge(profile.role)} · {profile.email || authUser.email}).
+                ({formatRoleBadge(profile.role)} ·{' '}
+                {getDisplayEmployeeId(profile) ||
+                  authEmailToEmployeeId(authUser.email) ||
+                  profile.uid}
+                ).
                 Your saved visits, orders, and routes stay synced in the cloud.
               </p>
             </div>

@@ -4,6 +4,7 @@ import { Route, UserProfile } from '../types';
 import {
   buildOrgHierarchyTree,
   canEditVisitOrder,
+  canManageDealer,
   canManageSubordinateOrder,
   canScheduleVisitFor,
   canSelectRoute,
@@ -11,12 +12,14 @@ import {
   computeCascadeSupervisorUpdates,
   computeSupervisorIds,
   getAccessibleUserIds,
+  getDealerAssignableRoutes,
   getEligibleManagers,
   getSelectableRoutesForUser,
   getSubordinateIds,
   isAdminRole,
   isFieldRole,
   normalizeUserRole,
+  resolveDealerOwnerForRoute,
 } from './roleHierarchy';
 
 function makeUser(
@@ -288,5 +291,139 @@ test('canManageSubordinateOrder and canEditVisitOrder allow ZSM and ASM to add/e
   assert.equal(canEditVisitOrder(adminUser, unassignedCompleted, orgUsers), true);
   assert.equal(canEditVisitOrder(adminUser, mr1Cancelled, orgUsers), true);
 });
+
+test('Admin, ZSM, and ASM can add and edit dealers on own and subordinate routes regardless of beat day, status, or prior ownerId', () => {
+  const rtZsmPaused = makeRoute({
+    id: 'rt_zsm_sun',
+    code: 'RT-11',
+    name: 'Sunday Zone Beat',
+    visitDay: 'Sunday',
+    status: 'Paused',
+    assignedUserId: zsmNorth.uid,
+    assignedUserName: zsmNorth.displayName,
+  });
+  const rtAsmTue = makeRoute({
+    id: 'rt_asm_tue',
+    code: 'RT-12',
+    name: 'Tuesday Area Beat',
+    visitDay: 'Tuesday',
+    status: 'Active',
+    assignedUserId: asmEast.uid,
+    assignedUserName: asmEast.displayName,
+  });
+  const rtMr1SatPaused = makeRoute({
+    id: 'rt_mr1_sat',
+    code: 'RT-13',
+    name: 'Saturday MR1 Beat',
+    visitDay: 'Saturday',
+    status: 'Paused',
+    assignedUserId: mr1.uid,
+    assignedUserName: mr1.displayName,
+  });
+  const rtMr3Wed = makeRoute({
+    id: 'rt_mr3_wed',
+    code: 'RT-14',
+    name: 'Wednesday MR3 Beat',
+    visitDay: 'Wednesday',
+    status: 'Active',
+    assignedUserId: mr3.uid,
+    assignedUserName: mr3.displayName,
+  });
+  const rtUnassigned = makeRoute({
+    id: 'rt_unassigned',
+    code: 'RT-15',
+    name: 'Other Zone Beat',
+    visitDay: 'Friday',
+    status: 'Active',
+    assignedUserId: mrUnassigned.uid,
+    assignedUserName: mrUnassigned.displayName,
+  });
+  const allRoutes = [rtUnassigned, rtMr3Wed, rtMr1SatPaused, rtAsmTue, rtZsmPaused];
+
+  // No beat-day or paused-status restriction for Admin, ZSM, or ASM
+  assert.deepEqual(
+    new Set(getDealerAssignableRoutes(adminUser, allRoutes, orgUsers).map((r) => r.id)),
+    new Set(['rt_zsm_sun', 'rt_asm_tue', 'rt_mr1_sat', 'rt_mr3_wed', 'rt_unassigned'])
+  );
+  assert.deepEqual(
+    new Set(getDealerAssignableRoutes(zsmNorth, allRoutes, orgUsers).map((r) => r.id)),
+    new Set(['rt_zsm_sun', 'rt_asm_tue', 'rt_mr1_sat', 'rt_mr3_wed'])
+  );
+  assert.deepEqual(
+    new Set(getDealerAssignableRoutes(asmEast, allRoutes, orgUsers).map((r) => r.id)),
+    new Set(['rt_asm_tue', 'rt_mr1_sat'])
+  );
+
+  // Dealers on subordinate routes can be edited by ZSM/ASM even if dealer.ownerId was originally Admin
+  const adminOwnedOnMr1Route = { ownerId: adminUser.uid, routeId: rtMr1SatPaused.id };
+  const mr3OwnedOnMr3Route = { ownerId: mr3.uid, routeId: rtMr3Wed.id };
+  const outsideDealer = { ownerId: mrUnassigned.uid, routeId: rtUnassigned.id };
+
+  assert.equal(canManageDealer(adminUser, outsideDealer, allRoutes, orgUsers), true);
+  assert.equal(canManageDealer(asmEast, adminOwnedOnMr1Route, allRoutes, orgUsers), true);
+  assert.equal(canManageDealer(zsmNorth, adminOwnedOnMr1Route, allRoutes, orgUsers), true);
+  assert.equal(canManageDealer(zsmNorth, mr3OwnedOnMr3Route, allRoutes, orgUsers), true);
+  assert.equal(canManageDealer(asmEast, mr3OwnedOnMr3Route, allRoutes, orgUsers), false);
+  assert.equal(canManageDealer(zsmNorth, outsideDealer, allRoutes, orgUsers), false);
+
+  // Owner resolution keeps route assignee for Admin, ZSM, and ASM (and fixes stale Admin ownerId on subordinate route)
+  const asmAccessible = new Set([asmEast.uid, mr1.uid, mr2.uid]);
+  assert.equal(
+    resolveDealerOwnerForRoute({
+      actorUid: asmEast.uid,
+      route: rtMr1SatPaused,
+      existingOwnerId: adminUser.uid,
+      accessibleUidSet: asmAccessible,
+      isAdmin: false,
+    }),
+    mr1.uid
+  );
+  assert.equal(
+    resolveDealerOwnerForRoute({
+      actorUid: asmEast.uid,
+      route: null,
+      existingOwnerId: adminUser.uid,
+      accessibleUidSet: asmAccessible,
+      isAdmin: false,
+    }),
+    asmEast.uid
+  );
+  assert.equal(
+    resolveDealerOwnerForRoute({
+      actorUid: adminUser.uid,
+      route: rtMr3Wed,
+      existingOwnerId: adminUser.uid,
+      accessibleUidSet: new Set(orgUsers.map((u) => u.uid)),
+      isAdmin: true,
+    }),
+    mr3.uid
+  );
+
+  // ZSM creating/editing a dealer on an indirect subordinate (MR under ASM) resolves to the MR
+  const zsmAccessible = new Set([zsmNorth.uid, asmEast.uid, asmWest.uid, mr1.uid, mr2.uid, mr3.uid]);
+  assert.equal(
+    resolveDealerOwnerForRoute({
+      actorUid: zsmNorth.uid,
+      route: rtMr1SatPaused,
+      existingOwnerId: adminUser.uid,
+      accessibleUidSet: zsmAccessible,
+      isAdmin: false,
+    }),
+    mr1.uid
+  );
+
+  // If a route has a stale/admin assignedUserId but a subordinate ownerId, fall back to subordinate ownerId
+  assert.equal(
+    resolveDealerOwnerForRoute({
+      actorUid: zsmNorth.uid,
+      route: { assignedUserId: 'stale_uid', ownerId: asmEast.uid },
+      existingOwnerId: adminUser.uid,
+      accessibleUidSet: zsmAccessible,
+      isAdmin: false,
+    }),
+    asmEast.uid
+  );
+});
+
 
 

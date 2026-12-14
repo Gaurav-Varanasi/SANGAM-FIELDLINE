@@ -1,5 +1,5 @@
-import { FormEvent, useEffect, useState } from 'react';
-import { Check, LocateFixed, Search, X } from 'lucide-react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
+import { AlertCircle, Check, LocateFixed, Search, X } from 'lucide-react';
 import {
   CreditStatus,
   Dealer,
@@ -23,6 +23,9 @@ interface DealerModalProps {
   routes: Route[];
   products: Product[];
   profileHqName?: string;
+  currentUserUid?: string;
+  isAdmin?: boolean;
+  isSupervisorOrAdmin?: boolean;
   onClose: () => void;
   onSubmit: (input: DealerFormInput, editingDealer: Dealer | null) => Promise<void> | void;
 }
@@ -74,6 +77,9 @@ export function DealerModal({
   routes,
   products,
   profileHqName,
+  currentUserUid,
+  isAdmin = false,
+  isSupervisorOrAdmin = false,
   onClose,
   onSubmit,
 }: DealerModalProps) {
@@ -86,16 +92,23 @@ export function DealerModal({
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [productSearch, setProductSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const prevOpenRef = useRef(false);
+  const prevDealerIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (open) {
+    const currentDealerId = dealer?.id ?? null;
+    if (open && (!prevOpenRef.current || prevDealerIdRef.current !== currentDealerId)) {
       setForm(buildInitialDealerForm(dealer, routes));
       setErrors({});
       setCapturingGps(false);
       setGpsError(null);
       setProductSearch('');
       setSubmitting(false);
+      setSubmitError(null);
     }
+    prevOpenRef.current = open;
+    prevDealerIdRef.current = currentDealerId;
   }, [open, dealer, routes]);
 
   if (!open) return null;
@@ -153,8 +166,21 @@ export function DealerModal({
       return;
     }
     setSubmitting(true);
+    setSubmitError(null);
     try {
       await onSubmit(form, dealer);
+    } catch (err) {
+      let friendly = 'Could not save dealer. Please check the fields and try again.';
+      if (err instanceof Error) {
+        try {
+          const parsed = JSON.parse(err.message) as { error?: string };
+          if (parsed?.error) friendly = parsed.error;
+          else if (err.message) friendly = err.message;
+        } catch {
+          if (err.message) friendly = err.message;
+        }
+      }
+      setSubmitError(friendly);
     } finally {
       setSubmitting(false);
     }
@@ -193,6 +219,15 @@ export function DealerModal({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} noValidate className="p-6 space-y-4">
+          {submitError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800"
+            >
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{submitError}</span>
+            </div>
+          )}
           <div>
             <label
               htmlFor="dealer-name"
@@ -418,20 +453,73 @@ export function DealerModal({
                       {dealer.routeName || dealer.routeId} (Current)
                     </option>
                   )}
-                  {routes.map((route) => (
-                    <option key={route.id} value={route.id}>
-                      {route.code} · {route.name}
-                      {route.assignedUserName ? ` — ${route.assignedUserName}` : ''} (
-                      {route.hqName})
-                    </option>
-                  ))}
+                  {(() => {
+                    const formatRouteOption = (route: Route) => {
+                      const parts = [`${route.code} · ${route.name}`];
+                      if (route.assignedUserName) {
+                        parts.push(`— ${route.assignedUserName}`);
+                      }
+                      const meta: string[] = [];
+                      if (route.hqName) meta.push(route.hqName);
+                      if (route.visitDay) meta.push(route.visitDay);
+                      if (route.status === 'Paused') meta.push('Paused');
+                      return `${parts.join(' ')}${meta.length > 0 ? ` (${meta.join(' · ')})` : ''}`;
+                    };
+
+                    if (!isAdmin && isSupervisorOrAdmin && currentUserUid) {
+                      const ownRoutes = routes.filter(
+                        (r) =>
+                          r.assignedUserId === currentUserUid ||
+                          r.ownerId === currentUserUid
+                      );
+                      const subRoutes = routes.filter(
+                        (r) =>
+                          r.assignedUserId !== currentUserUid &&
+                          r.ownerId !== currentUserUid
+                      );
+                      if (ownRoutes.length > 0 && subRoutes.length > 0) {
+                        return (
+                          <>
+                            <optgroup label="My Routes">
+                              {ownRoutes.map((route) => (
+                                <option key={route.id} value={route.id}>
+                                  {formatRouteOption(route)}
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label="Subordinate Routes">
+                              {subRoutes.map((route) => (
+                                <option key={route.id} value={route.id}>
+                                  {formatRouteOption(route)}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </>
+                        );
+                      }
+                    }
+
+                    return routes.map((route) => (
+                      <option key={route.id} value={route.id}>
+                        {formatRouteOption(route)}
+                      </option>
+                    ));
+                  })()}
                 </select>
                 {selectedRoute && (
                   <p className="mt-1 text-xs text-slate-500">
-                    Linked HQ: {selectedRoute.hqName}
+                    Linked HQ: {selectedRoute.hqName || 'Unassigned HQ'}
                     {selectedRoute.assignedUserName
                       ? ` · Assigned to ${selectedRoute.assignedUserName}`
                       : ''}
+                    {selectedRoute.visitDay ? ` · ${selectedRoute.visitDay}` : ''}
+                  </p>
+                )}
+                {isSupervisorOrAdmin && (
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {isAdmin
+                      ? 'All organization routes are available — no beat or day restriction.'
+                      : 'All routes mapped to you and your subordinates are available — no beat or day restriction.'}
                   </p>
                 )}
                 {errors.routeId && (

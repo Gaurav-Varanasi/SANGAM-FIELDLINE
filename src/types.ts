@@ -55,6 +55,9 @@ export type NavSection =
 
 export interface UserProfile {
   uid: string;
+  employeeId?: string;
+  mobile?: string;
+  contactEmail?: string;
   displayName: string;
   email: string;
   hqId: string;
@@ -318,8 +321,32 @@ export interface UserInviteFormInput {
   managerId?: string;
 }
 
+export interface UserCreateFormInput {
+  employeeId: string;
+  displayName: string;
+  mobile: string;
+  contactEmail?: string;
+  password: string;
+  role: UserRole;
+  hqId: string;
+  managerId?: string;
+}
+
+export interface CreatedUserCredentials {
+  uid: string;
+  employeeId: string;
+  displayName: string;
+  mobile: string;
+  contactEmail?: string;
+  password: string;
+  role: UserRole;
+  hqName: string;
+}
+
 export interface UserEditFormInput {
   displayName: string;
+  mobile?: string;
+  contactEmail?: string;
   role: UserRole;
   hqId: string;
   status: UserStatus;

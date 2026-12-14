@@ -12,15 +12,89 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    // Employee ID + Password auth only (rejects Google / personal email sign-in for staff; supports password-rotation revisions .r1..r9999)
+    function isPasswordAuth() {
+      return isSignedIn() &&
+        request.auth.token.firebase.sign_in_provider == 'password' &&
+        request.auth.token.email is string &&
+        request.auth.token.email.matches('^[a-z0-9][a-z0-9_\\-]{2,23}(\\.r[0-9]{1,4})?@emp\\.sangamfieldline\\.app$');
     }
 
-    function isBootstrapAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'Gaurav.vns90@gmail.com' ||
-        request.auth.token.email == 'gaurav.vns90@gmail.com'
+    // Verified Google Sign-In (strictly restricted to database-verified Administrators on the Admin Login page)
+    function isVerifiedGoogleAuth() {
+      return isSignedIn() &&
+        request.auth.token.firebase.sign_in_provider == 'google.com' &&
+        request.auth.token.email is string &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isActiveProfileData(data) {
+      return !('status' in data) || data.status != 'blocked';
+    }
+
+    function isAdminProfileData(data) {
+      return 'role' in data &&
+        isAdminRoleValue(data.role) &&
+        isActiveProfileData(data);
+    }
+
+    function isDatabaseVerifiedGoogleAdmin() {
+      return isVerifiedGoogleAuth() && (
+        request.auth.token.email.lower() == 'gaurav.vns90@gmail.com' ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          isAdminProfileData(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        )
       );
+    }
+
+    function isValidEmployeeIdValue(val) {
+      return val is string &&
+        val.size() >= 3 &&
+        val.size() <= 24 &&
+        val.matches('^[A-Z0-9][A-Z0-9_\\-]{2,23}$');
+    }
+
+    function isValidOptionalContactEmail(val) {
+      return val == '' ||
+        (val is string && val.size() >= 3 && val.size() <= 160 && val.matches('^[^ @]+@[^ @]+\\.[^ @]+$'));
+    }
+
+    function isAdminOwnershipTransfer() {
+      return incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'updatedAt']) &&
+        isValidId(incoming().ownerId) &&
+        isAdmin();
+    }
+
+    function isValidAdminUserFieldPatch(userId) {
+      let changed = incoming().diff(existing()).affectedKeys();
+      return isAdmin() &&
+        incoming().updatedAt == request.time &&
+        changed.hasOnly([
+          'employeeId', 'contactEmail', 'mobile', 'displayName',
+          'role', 'status', 'hqId', 'hqName',
+          'managerId', 'managerName', 'supervisorIds',
+          'assignedRouteIds', 'updatedAt'
+        ]) &&
+        (!('employeeId' in changed) || incoming().employeeId == '' || isValidEmployeeIdValue(incoming().employeeId)) &&
+        (!('mobile' in changed) || (incoming().mobile is string && incoming().mobile.size() <= 20)) &&
+        (!('contactEmail' in changed) || isValidOptionalContactEmail(incoming().contactEmail)) &&
+        (!('displayName' in changed) || (incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 100)) &&
+        (!('role' in changed) || (isValidRole(incoming().role) && (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))))) &&
+        (!('status' in changed) || incoming().status in ['active', 'blocked']) &&
+        (!('hqId' in changed) || (isOptionalValidId(incoming().hqId) && (incoming().hqId == '' || isFieldRole(incoming().role)))) &&
+        (!('hqName' in changed) || (incoming().hqName is string && incoming().hqName.size() <= 100)) &&
+        (!('managerId' in changed) || (isOptionalValidId(incoming().managerId) && (incoming().managerId == '' || incoming().managerId != userId))) &&
+        (!('managerName' in changed) || (incoming().managerName is string && incoming().managerName.size() <= 100)) &&
+        (!('supervisorIds' in changed) || isValidSupervisorIdList(incoming().supervisorIds)) &&
+        (!('assignedRouteIds' in changed) || isValidRouteIdList(incoming().assignedRouteIds));
+    }
+
+    function isPrimaryAdminBootstrapUser() {
+      return isPasswordAuth() &&
+        exists(/databases/$(database)/documents/system/authConfig) &&
+        get(/databases/$(database)/documents/system/authConfig).data.primaryAdminUid == request.auth.uid;
     }
 
     function isValidRole(role) {
@@ -39,51 +113,31 @@ service cloud.firestore {
       return 'inv_' + email.lower().replace('[^a-z0-9]', '_');
     }
 
-    function hasVerifiedEmailForInvite() {
-      return isVerified() &&
-        request.auth.token.email is string &&
-        request.auth.token.email.size() >= 3 &&
-        request.auth.token.email.size() <= 120;
-    }
-
-    function hasMatchingInvite() {
-      return hasVerifiedEmailForInvite() &&
-        exists(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))) &&
-        get(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))).data.email == request.auth.token.email.lower();
-    }
-
-    function matchingInvite() {
-      return get(/databases/$(database)/documents/userInvites/$(emailToInviteId(request.auth.token.email))).data;
-    }
-
-    function isInviteBlocked() {
-      return hasMatchingInvite() && matchingInvite().status == 'blocked';
-    }
-
     function isManagerRole() {
-      return isVerified() &&
+      return isPasswordAuth() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        isAdminRoleValue(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role) &&
-        (
-          !('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked'
-        );
+        isAdminProfileData(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
     }
 
     function isAdmin() {
-      return isBootstrapAdmin() || isManagerRole();
+      return isDatabaseVerifiedGoogleAdmin() ||
+        isManagerRole() ||
+        (
+          isPasswordAuth() &&
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          isPrimaryAdminBootstrapUser()
+        );
     }
 
+    // Only Admin-authorized password accounts or database-verified Google Admins can access workspace data.
     function isActiveUser() {
-      return isVerified() && (
-        isBootstrapAdmin() ||
-        (
-          exists(/databases/$(database)/documents/users/$(request.auth.uid))
-            ? (
-                !('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-                get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'blocked'
-              )
-            : !isInviteBlocked()
+      return isDatabaseVerifiedGoogleAdmin() || (
+        isPasswordAuth() && (
+          (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            isActiveProfileData(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+          ) ||
+          isPrimaryAdminBootstrapUser()
         )
       );
     }
@@ -98,26 +152,308 @@ service cloud.firestore {
 
     function isSupervisorUser() {
       return isAdmin() || (
-        isVerified() &&
+        isPasswordAuth() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ASM', 'ZSM']
+      );
+    }
+
+    function getUserDataOrNull(uid) {
+      return isValidId(uid) && exists(/databases/$(database)/documents/users/$(uid))
+        ? get(/databases/$(database)/documents/users/$(uid)).data
+        : null;
+    }
+
+    function getRouteDataOrNull(routeId) {
+      return isValidId(routeId) && exists(/databases/$(database)/documents/routes/$(routeId))
+        ? get(/databases/$(database)/documents/routes/$(routeId)).data
+        : null;
+    }
+
+    function isDirectReportOfSelf(uid) {
+      let mgr = getUserDataOrNull(uid);
+      return mgr != null && (
+        ('managerId' in mgr && mgr.managerId == request.auth.uid) ||
+        ('supervisorIds' in mgr && mgr.supervisorIds is list && request.auth.uid in mgr.supervisorIds)
+      );
+    }
+
+    function isSubordinateUserDoc(target) {
+      return target != null && (
+        ('managerId' in target && target.managerId == request.auth.uid) ||
+        ('supervisorIds' in target && target.supervisorIds is list && request.auth.uid in target.supervisorIds) ||
+        (
+          'managerId' in target &&
+          isValidId(target.managerId) &&
+          target.managerId != request.auth.uid &&
+          isDirectReportOfSelf(target.managerId)
+        )
       );
     }
 
     function isSubordinateUid(targetUid) {
       return isValidId(targetUid) &&
         targetUid != request.auth.uid &&
-        exists(/databases/$(database)/documents/users/$(targetUid)) &&
+        isSubordinateUserDoc(getUserDataOrNull(targetUid));
+    }
+
+    function isAccessibleRouteData(rt) {
+      return rt != null && (
+        ('assignedUserId' in rt && rt.assignedUserId == request.auth.uid) ||
+        ('ownerId' in rt && rt.ownerId == request.auth.uid) ||
+        ('assignedUserId' in rt && isSubordinateUid(rt.assignedUserId)) ||
         (
+          'ownerId' in rt &&
+          (!('assignedUserId' in rt) || rt.ownerId != rt.assignedUserId) &&
+          isSubordinateUid(rt.ownerId)
+        )
+      );
+    }
+
+    function isAccessibleRouteId(routeId) {
+      return isAccessibleRouteData(getRouteDataOrNull(routeId));
+    }
+
+    function isHqValidForDealer(data, rt, selfDoc, admin) {
+      return !('hqId' in data) ||
+        data.hqId == '' ||
+        (rt != null && 'hqId' in rt && rt.hqId == data.hqId) ||
+        (selfDoc != null && 'hqId' in selfDoc && selfDoc.hqId == data.hqId) ||
+        exists(/databases/$(database)/documents/hqs/$(data.hqId)) ||
+        (admin && existsAfter(/databases/$(database)/documents/hqs/$(data.hqId)));
+    }
+
+    function canFieldUserCreateDealerOnRoute(data, selfDoc) {
+      let rt = getRouteDataOrNull(data.routeId);
+      return rt != null &&
+        isHqValidForDealer(data, rt, selfDoc, false) &&
+        (
+          // Own route (assigned to self or owned by self): owner may be self or a verified subordinate
           (
-            'managerId' in get(/databases/$(database)/documents/users/$(targetUid)).data &&
-            get(/databases/$(database)/documents/users/$(targetUid)).data.managerId == request.auth.uid
+            (
+              ('assignedUserId' in rt && rt.assignedUserId == request.auth.uid) ||
+              ('ownerId' in rt && rt.ownerId == request.auth.uid)
+            ) &&
+            (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId))
           ) ||
+          // Subordinate route where dealer owner matches the route's assigned user (single subordinate lookup!)
           (
-            'supervisorIds' in get(/databases/$(database)/documents/users/$(targetUid)).data &&
-            request.auth.uid in get(/databases/$(database)/documents/users/$(targetUid)).data.supervisorIds
+            'assignedUserId' in rt &&
+            rt.assignedUserId == data.ownerId &&
+            isSubordinateUid(data.ownerId)
+          ) ||
+          // Subordinate route where dealer owner matches the route's ownerId (single subordinate lookup!)
+          (
+            'ownerId' in rt &&
+            rt.ownerId == data.ownerId &&
+            isSubordinateUid(data.ownerId)
+          ) ||
+          // Subordinate route where supervisor assigns self as dealer owner
+          (
+            data.ownerId == request.auth.uid &&
+            (
+              ('assignedUserId' in rt && isSubordinateUid(rt.assignedUserId)) ||
+              (
+                'ownerId' in rt &&
+                (!('assignedUserId' in rt) || rt.ownerId != rt.assignedUserId) &&
+                isSubordinateUid(rt.ownerId)
+              )
+            )
+          ) ||
+          // Subordinate route where dealer owner is another verified subordinate
+          (
+            data.ownerId != request.auth.uid &&
+            isSubordinateUid(data.ownerId) &&
+            (
+              ('assignedUserId' in rt && rt.assignedUserId != data.ownerId && isSubordinateUid(rt.assignedUserId)) ||
+              (
+                'ownerId' in rt &&
+                rt.ownerId != data.ownerId &&
+                (!('assignedUserId' in rt) || rt.ownerId != rt.assignedUserId) &&
+                isSubordinateUid(rt.ownerId)
+              )
+            )
           )
         );
+    }
+
+    function canAdminCreateDealer(data) {
+      return data.routeId == ''
+        ? isHqValidForDealer(data, null, null, true)
+        : (
+            (
+              exists(/databases/$(database)/documents/routes/$(data.routeId)) &&
+              isHqValidForDealer(
+                data,
+                get(/databases/$(database)/documents/routes/$(data.routeId)).data,
+                null,
+                true
+              )
+            ) ||
+            (
+              existsAfter(/databases/$(database)/documents/routes/$(data.routeId)) &&
+              isHqValidForDealer(
+                data,
+                getAfter(/databases/$(database)/documents/routes/$(data.routeId)).data,
+                null,
+                true
+              )
+            )
+          );
+    }
+
+    function canCreateDealer() {
+      let data = incoming();
+      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
+        ? canAdminCreateDealer(data)
+        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateDealer(data));
+    }
+
+    function canNonRootCreateDealer(data) {
+      let selfDoc = getUserDataOrNull(request.auth.uid);
+      return (
+        (selfDoc != null && isAdminProfileData(selfDoc)) ||
+        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+      )
+        ? canAdminCreateDealer(data)
+        : (
+            isPasswordAuth() &&
+            selfDoc != null &&
+            isActiveProfileData(selfDoc) &&
+            (
+              data.routeId == ''
+                ? (
+                    (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId)) &&
+                    isHqValidForDealer(data, null, selfDoc, false)
+                  )
+                : canFieldUserCreateDealerOnRoute(data, selfDoc)
+            )
+          );
+    }
+
+    function hasAllowedFieldDealerUpdateKeys(data, prev) {
+      return data.diff(prev).affectedKeys().hasOnly([
+        'name', 'contactName', 'phone', 'email', 'city', 'address',
+        'latitude', 'longitude',
+        'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+        'visitCadenceDays', 'productIds', 'notes', 'ownerId', 'updatedAt'
+      ]);
+    }
+
+    function canFieldUserAccessPrevDealer(prev, data, sameRouteAccessible) {
+      return ('ownerId' in prev && prev.ownerId == request.auth.uid) ||
+        sameRouteAccessible ||
+        ('ownerId' in prev && prev.ownerId != data.ownerId && isSubordinateUid(prev.ownerId)) ||
+        ('routeId' in prev && prev.routeId != '' && prev.routeId != data.routeId && isAccessibleRouteId(prev.routeId));
+    }
+
+    function canFieldUserUpdateDealer(data, prev, selfDoc) {
+      return hasAllowedFieldDealerUpdateKeys(data, prev) && (
+        (!('routeId' in data) || data.routeId == '')
+          ? (
+              (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId)) &&
+              isHqValidForDealer(data, null, selfDoc, false) &&
+              (
+                ('ownerId' in prev && prev.ownerId == request.auth.uid) ||
+                ('ownerId' in prev && prev.ownerId == data.ownerId) ||
+                ('ownerId' in prev && isSubordinateUid(prev.ownerId)) ||
+                ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId))
+              )
+            )
+          : canFieldUserUpdateDealerOnRoute(data, prev, selfDoc)
+      );
+    }
+
+    function canFieldUserUpdateDealerOnRoute(data, prev, selfDoc) {
+      let nextRt = getRouteDataOrNull(data.routeId);
+      let sameRoute = 'routeId' in prev && prev.routeId != '' && prev.routeId == data.routeId;
+      return nextRt != null &&
+        isHqValidForDealer(data, nextRt, selfDoc, false) &&
+        (
+          (
+            (
+              ('assignedUserId' in nextRt && nextRt.assignedUserId == request.auth.uid) ||
+              ('ownerId' in nextRt && nextRt.ownerId == request.auth.uid)
+            ) &&
+            (data.ownerId == request.auth.uid || isSubordinateUid(data.ownerId)) &&
+            canFieldUserAccessPrevDealer(prev, data, sameRoute || prev.ownerId == data.ownerId)
+          ) ||
+          (
+            'assignedUserId' in nextRt &&
+            nextRt.assignedUserId == data.ownerId &&
+            isSubordinateUid(data.ownerId) &&
+            canFieldUserAccessPrevDealer(prev, data, sameRoute || prev.ownerId == data.ownerId)
+          ) ||
+          (
+            'ownerId' in nextRt &&
+            nextRt.ownerId == data.ownerId &&
+            isSubordinateUid(data.ownerId) &&
+            canFieldUserAccessPrevDealer(prev, data, sameRoute || prev.ownerId == data.ownerId)
+          ) ||
+          (
+            data.ownerId == request.auth.uid &&
+            (
+              ('assignedUserId' in nextRt && isSubordinateUid(nextRt.assignedUserId)) ||
+              (
+                'ownerId' in nextRt &&
+                (!('assignedUserId' in nextRt) || nextRt.ownerId != nextRt.assignedUserId) &&
+                isSubordinateUid(nextRt.ownerId)
+              )
+            ) &&
+            canFieldUserAccessPrevDealer(prev, data, sameRoute)
+          ) ||
+          (
+            data.ownerId != request.auth.uid &&
+            isSubordinateUid(data.ownerId) &&
+            (
+              ('assignedUserId' in nextRt && nextRt.assignedUserId != data.ownerId && isSubordinateUid(nextRt.assignedUserId)) ||
+              (
+                'ownerId' in nextRt &&
+                nextRt.ownerId != data.ownerId &&
+                (!('assignedUserId' in nextRt) || nextRt.ownerId != nextRt.assignedUserId) &&
+                isSubordinateUid(nextRt.ownerId)
+              )
+            ) &&
+            canFieldUserAccessPrevDealer(prev, data, sameRoute || prev.ownerId == data.ownerId)
+          )
+        );
+    }
+
+    function canAdminUpdateDealer(data) {
+      return (!('routeId' in data) || data.routeId == '')
+        ? isHqValidForDealer(data, null, null, true)
+        : (
+            exists(/databases/$(database)/documents/routes/$(data.routeId)) &&
+            isHqValidForDealer(
+              data,
+              get(/databases/$(database)/documents/routes/$(data.routeId)).data,
+              null,
+              true
+            )
+          );
+    }
+
+    function canUpdateDealer() {
+      let data = incoming();
+      let prev = existing();
+      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
+        ? canAdminUpdateDealer(data)
+        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootUpdateDealer(data, prev));
+    }
+
+    function canNonRootUpdateDealer(data, prev) {
+      let selfDoc = getUserDataOrNull(request.auth.uid);
+      return (
+        (selfDoc != null && isAdminProfileData(selfDoc)) ||
+        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+      )
+        ? canAdminUpdateDealer(data)
+        : (
+            isPasswordAuth() &&
+            selfDoc != null &&
+            isActiveProfileData(selfDoc) &&
+            canFieldUserUpdateDealer(data, prev, selfDoc)
+          );
     }
 
     function incoming() {
@@ -244,13 +580,47 @@ service cloud.firestore {
     }
 
     // --- Entity Validation Blueprints (Synchronized with firebase-blueprint.json) ---
+    function isValidAuthConfig(data) {
+      return data.keys().hasAll([
+        'adminInitialized', 'primaryAdminUid', 'primaryAdminEmployeeId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'adminInitialized', 'primaryAdminUid', 'primaryAdminEmployeeId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.adminInitialized == true &&
+      isValidId(data.primaryAdminUid) &&
+      data.primaryAdminUid == request.auth.uid &&
+      isValidEmployeeIdValue(data.primaryAdminEmployeeId) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidEmployeeLoginDirectory(data, employeeId) {
+      return data.keys().hasAll([
+        'employeeId', 'authEmail', 'revision', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'employeeId', 'authEmail', 'revision', 'updatedAt'
+      ]) &&
+      isValidEmployeeIdValue(data.employeeId) &&
+      data.employeeId == employeeId &&
+      data.authEmail is string &&
+      data.authEmail.size() >= 10 &&
+      data.authEmail.size() <= 80 &&
+      data.authEmail.matches('^[a-z0-9][a-z0-9_\\-]{2,23}(\\.r[0-9]{1,4})?@emp\\.sangamfieldline\\.app$') &&
+      data.revision is int &&
+      data.revision >= 0 &&
+      data.revision <= 9999 &&
+      data.updatedAt is timestamp;
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll([
         'uid', 'displayName', 'email', 'hqId', 'hqName',
         'assignedRouteIds', 'role', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'uid', 'displayName', 'email', 'hqId', 'hqName',
+        'uid', 'employeeId', 'mobile', 'contactEmail', 'displayName', 'email', 'hqId', 'hqName',
         'assignedRouteIds', 'role', 'status',
         'managerId', 'managerName', 'supervisorIds',
         'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
@@ -260,6 +630,9 @@ service cloud.firestore {
       ]) &&
       isValidId(data.uid) &&
       data.uid == userId &&
+      (!('employeeId' in data) || data.employeeId == '' || isValidEmployeeIdValue(data.employeeId)) &&
+      (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 20)) &&
+      (!('contactEmail' in data) || isValidOptionalContactEmail(data.contactEmail)) &&
       data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
       data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
       isOptionalValidId(data.hqId) &&
@@ -372,9 +745,41 @@ service cloud.firestore {
       (!('productIds' in data) || isValidProductIdList(data.productIds)) &&
       data.notes is string && data.notes.size() <= 1000 &&
       isValidId(data.ownerId) &&
-      (data.ownerId == request.auth.uid || (isSupervisorUser() && isSubordinateUid(data.ownerId)) || isAdmin()) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
+    }
+
+    function isValidDealerFieldUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return data.updatedAt == request.time &&
+        !('createdAt' in changed) &&
+        changed.hasOnly([
+          'code', 'name', 'contactName', 'phone', 'email', 'city', 'address',
+          'latitude', 'longitude',
+          'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
+          'visitCadenceDays', 'productIds', 'notes', 'ownerId', 'updatedAt'
+        ]) &&
+        (!('code' in changed) || (data.code is string && data.code.size() >= 2 && data.code.size() <= 32)) &&
+        (!('name' in changed) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 120)) &&
+        (!('contactName' in changed) || (data.contactName is string && data.contactName.size() >= 1 && data.contactName.size() <= 100)) &&
+        (!('phone' in changed) || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('email' in changed) || (data.email is string && data.email.size() <= 160)) &&
+        (!('city' in changed) || (data.city is string && data.city.size() >= 1 && data.city.size() <= 80)) &&
+        (!('address' in changed) || (data.address is string && data.address.size() <= 200)) &&
+        ((!('latitude' in changed) && !('longitude' in changed)) || isValidOptionalGps(data)) &&
+        (!('routeId' in changed) || isOptionalValidId(data.routeId)) &&
+        (!('routeName' in changed) || (data.routeName is string && data.routeName.size() <= 100)) &&
+        (!('hqId' in changed) || isOptionalValidId(data.hqId)) &&
+        (!('hqName' in changed) || (data.hqName is string && data.hqName.size() <= 100)) &&
+        (!('tier' in changed) || data.tier in ['Platinum', 'Gold', 'Standard']) &&
+        (!('creditStatus' in changed) || data.creditStatus in ['Good', 'Review']) &&
+        (!('visitCadenceDays' in changed) || (data.visitCadenceDays is number && data.visitCadenceDays >= 1 && data.visitCadenceDays <= 180)) &&
+        (!('productIds' in changed) || isValidProductIdList(data.productIds)) &&
+        (!('notes' in changed) || (data.notes is string && data.notes.size() <= 1000)) &&
+        (!('ownerId' in changed) || isValidId(data.ownerId)) &&
+        'ownerId' in data && isValidId(data.ownerId) &&
+        (!('routeId' in data) || isOptionalValidId(data.routeId)) &&
+        (!('hqId' in data) || isOptionalValidId(data.hqId));
     }
 
     function isValidProduct(data) {
@@ -520,100 +925,122 @@ service cloud.firestore {
       data.createdAt is timestamp;
     }
 
-    // --- Collection: /users/{userId} (PII Isolated, Self + Subordinate Read for Supervisors) ---
+    // --- Collection: /system/{configId} (Read-Only Admin Config — Client Bootstrap Permanently Locked) ---
+    match /system/{configId} {
+      allow get: if (isPasswordAuth() || isDatabaseVerifiedGoogleAdmin()) && isValidId(configId) && configId == 'authConfig';
+      allow list: if false;
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // --- Collection: /employeeLogins/{employeeId} (Non-PII Active Login Revision Directory) ---
+    match /employeeLogins/{employeeId} {
+      // Single-document lookup by exact valid Employee ID before sign-in; listing is strictly forbidden.
+      allow get: if isValidEmployeeIdValue(employeeId);
+      allow list: if false;
+
+      allow create, update: if isAdmin() &&
+        isValidId(employeeId) &&
+        isValidEmployeeIdValue(employeeId) &&
+        isValidEmployeeLoginDirectory(incoming(), employeeId) &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(employeeId);
+    }
+
+    // --- Collection: /users/{userId} (Admin-Provisioned Field Users Only, No Adding/Promoting Admins) ---
     match /users/{userId} {
-      // Blocked users can still read their own profile doc so the UI renders the Access Blocked screen cleanly.
-      allow get: if isVerified() && isValidId(userId) && (
-        request.auth.uid == userId ||
+      // Signed-in accounts can check their own profile doc so the UI detects unauthorized, non-admin, or blocked accounts cleanly.
+      allow get: if isValidId(userId) && (
         isAdmin() ||
-        ('managerId' in existing() && existing().managerId == request.auth.uid) ||
-        ('supervisorIds' in existing() && request.auth.uid in existing().supervisorIds)
+        (isVerifiedGoogleAuth() && request.auth.uid == userId) ||
+        (isPasswordAuth() && (
+          request.auth.uid == userId ||
+          ('managerId' in existing() && existing().managerId == request.auth.uid) ||
+          ('supervisorIds' in existing() && existing().supervisorIds is list && request.auth.uid in existing().supervisorIds) ||
+          ('managerId' in existing() && isSubordinateUid(existing().managerId))
+        ))
       );
       allow list: if isActiveUser() && (
         resource.data.uid == request.auth.uid ||
         isAdmin() ||
         ('managerId' in resource.data && resource.data.managerId == request.auth.uid) ||
-        ('supervisorIds' in resource.data && request.auth.uid in resource.data.supervisorIds)
+        ('supervisorIds' in resource.data && resource.data.supervisorIds is list && request.auth.uid in resource.data.supervisorIds) ||
+        ('managerId' in resource.data && isSubordinateUid(resource.data.managerId))
       );
 
-      allow create: if isVerified() &&
-        isValidId(userId) &&
+      // Admins can ONLY create field users (MR, ASM, ZSM) — creating new ADMIN users is strictly forbidden.
+      // The workspace owner's verified Google account may initialize only its own ADMIN profile doc if absent.
+      allow create: if isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
-        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
           (
+            isAdmin() &&
+            isFieldRole(incoming().role)
+          ) ||
+          (
+            isVerifiedGoogleAuth() &&
+            request.auth.token.email.lower() == 'gaurav.vns90@gmail.com' &&
             request.auth.uid == userId &&
-            (
-              hasMatchingInvite()
-                ? (
-                    incoming().role == matchingInvite().role &&
-                    ('status' in incoming()) &&
-                    incoming().status == matchingInvite().status &&
-                    (
-                      (!('managerId' in incoming()) || incoming().managerId == '')
-                        ? (!('managerId' in matchingInvite()) || matchingInvite().managerId == '')
-                        : ('managerId' in matchingInvite() && incoming().managerId == matchingInvite().managerId)
-                    ) &&
-                    (
-                      (!('supervisorIds' in incoming()) || incoming().supervisorIds.size() == 0)
-                        ? (!('supervisorIds' in matchingInvite()) || matchingInvite().supervisorIds.size() == 0)
-                        : ('supervisorIds' in matchingInvite() && incoming().supervisorIds == matchingInvite().supervisorIds)
-                    )
-                  )
-                : (
-                    incoming().role in ['MR', 'rep'] &&
-                    (!('status' in incoming()) || incoming().status == 'active') &&
-                    (!('managerId' in incoming()) || incoming().managerId == '') &&
-                    (!('supervisorIds' in incoming()) || incoming().supervisorIds.size() == 0)
-                  )
-            )
+            !exists(/databases/$(database)/documents/users/$(userId)) &&
+            incoming().role == 'ADMIN' &&
+            ('status' in incoming()) &&
+            incoming().status == 'active' &&
+            incoming().hqId == '' &&
+            (!('managerId' in incoming()) || incoming().managerId == '') &&
+            (!('supervisorIds' in incoming()) || incoming().supervisorIds.size() == 0)
           )
         );
 
       allow update: if isActiveUser() &&
-        isValidId(userId) &&
-        isValidUserProfile(incoming(), userId) &&
-        (incoming().hqId == '' || isFieldRole(incoming().role) || incoming().hqId == existing().hqId) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          isAdmin() ||
+        isValidId(userId) && (
+          isValidAdminUserFieldPatch(userId) ||
           (
-            request.auth.uid == userId &&
-            incoming().role == existing().role &&
+            isValidUserProfile(incoming(), userId) &&
+            (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))) &&
+            (incoming().hqId == '' || isFieldRole(incoming().role) || ('hqId' in existing() && incoming().hqId == existing().hqId)) &&
+            (!('uid' in existing()) || incoming().uid == existing().uid) &&
+            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+            incoming().updatedAt == request.time &&
             (
-              // Action 1: Update Display Name
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'displayName', 'updatedAt'
-              ]) ||
-              // Action 2: Update or Clear Last Known GPS Location
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
-                'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
-                'updatedAt'
-              ]) ||
-              // Action 3: Set or Clear Daily Route Visit
+              isAdmin() ||
               (
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'
-                ]) &&
+                request.auth.uid == userId &&
+                incoming().role == existing().role &&
                 (
-                  !('dailyRouteId' in incoming()) ||
-                  incoming().dailyRouteId == '' ||
+                  // Action 1: Update Own Profile Contact Data (Display Name, Email ID data, Mobile)
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'displayName', 'contactEmail', 'mobile', 'updatedAt'
+                  ]) ||
+                  // Action 2: Update or Clear Last Known GPS Location
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
+                    'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
+                    'updatedAt'
+                  ]) ||
+                  // Action 3: Set or Clear Daily Route Visit
                   (
-                    exists(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'
+                    ]) &&
                     (
-                      get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId == request.auth.uid ||
-                      get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId == request.auth.uid ||
+                      !('dailyRouteId' in incoming()) ||
+                      incoming().dailyRouteId == '' ||
                       (
-                        isSupervisorUser() &&
+                        exists(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)) &&
                         (
-                          isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId) ||
-                          isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId)
+                          get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId == request.auth.uid ||
+                          get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId == request.auth.uid ||
+                          (
+                            isSupervisorUser() &&
+                            (
+                              isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId) ||
+                              isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId)
+                            )
+                          )
                         )
                       )
                     )
@@ -627,22 +1054,15 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(userId);
     }
 
-    // --- Collection: /userInvites/{inviteId} (Admin Pre-Registration & Pre-Blocking) ---
+    // --- Collection: /userInvites/{inviteId} (Legacy Invite Cleanup — Admin Only, Field Roles Only) ---
     match /userInvites/{inviteId} {
-      allow get: if isVerified() && isValidId(inviteId) && (
-        isAdmin() ||
-        (
-          hasVerifiedEmailForInvite() &&
-          inviteId == emailToInviteId(request.auth.token.email) &&
-          (resource == null || existing().email == request.auth.token.email.lower())
-        )
-      );
+      allow get: if isAdmin() && isValidId(inviteId);
       allow list: if isAdmin();
 
       allow create: if isAdmin() &&
         isValidId(inviteId) &&
         isValidUserInvite(incoming(), inviteId) &&
-        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
+        isFieldRole(incoming().role) &&
         incoming().invitedBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -650,7 +1070,7 @@ service cloud.firestore {
       allow update: if isAdmin() &&
         isValidId(inviteId) &&
         isValidUserInvite(incoming(), inviteId) &&
-        (incoming().hqId == '' || isFieldRole(incoming().role)) &&
+        isFieldRole(incoming().role) &&
         incoming().email == existing().email &&
         incoming().invitedBy == existing().invitedBy &&
         incoming().createdAt == existing().createdAt &&
@@ -682,10 +1102,14 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
 
       allow update: if isAdmin() &&
-        isValidId(hqId) &&
-        isValidHQ(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
+        isValidId(hqId) && (
+          isAdminOwnershipTransfer() ||
+          (
+            isValidHQ(incoming()) &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time
+          )
+        );
 
       allow delete: if isAdmin() && isValidId(hqId);
     }
@@ -693,17 +1117,14 @@ service cloud.firestore {
     // --- Collection: /routes/{routeId} ---
     match /routes/{routeId} {
       allow get: if isActiveUser() && isValidId(routeId) && (
-        existing().ownerId == request.auth.uid ||
-        existing().assignedUserId == request.auth.uid ||
-        isSubordinateUid(existing().ownerId) ||
-        isSubordinateUid(existing().assignedUserId) ||
+        isAccessibleRouteData(existing()) ||
         isAdmin()
       );
       allow list: if isActiveUser() && (
-        resource.data.ownerId == request.auth.uid ||
         resource.data.assignedUserId == request.auth.uid ||
-        isSubordinateUid(resource.data.ownerId) ||
+        resource.data.ownerId == request.auth.uid ||
         isSubordinateUid(resource.data.assignedUserId) ||
+        (resource.data.ownerId != resource.data.assignedUserId && isSubordinateUid(resource.data.ownerId)) ||
         isAdmin()
       );
 
@@ -717,13 +1138,34 @@ service cloud.firestore {
         isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role);
 
       allow update: if isAdmin() &&
-        isValidId(routeId) &&
-        isValidRoute(incoming()) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        exists(/databases/$(database)/documents/hqs/$(incoming().hqId)) &&
-        existsAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)) &&
-        isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role);
+        isValidId(routeId) && (
+          isAdminOwnershipTransfer() ||
+          (
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'assignedUserId', 'updatedAt']) &&
+            (!('ownerId' in incoming().diff(existing()).affectedKeys()) || isValidId(incoming().ownerId)) &&
+            (
+              !('assignedUserId' in incoming().diff(existing()).affectedKeys()) ||
+              (
+                existsAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)) &&
+                isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role)
+              )
+            )
+          ) ||
+          (
+            isValidRoute(incoming()) &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            (incoming().hqId == existing().hqId || exists(/databases/$(database)/documents/hqs/$(incoming().hqId))) &&
+            (
+              incoming().assignedUserId == existing().assignedUserId ||
+              (
+                existsAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)) &&
+                isFieldRole(getAfter(/databases/$(database)/documents/users/$(incoming().assignedUserId)).data.role)
+              )
+            )
+          )
+        );
 
       allow delete: if isAdmin() && isValidId(routeId);
     }
@@ -733,99 +1175,36 @@ service cloud.firestore {
       allow get: if isActiveUser() && isValidId(dealerId) && (
         existing().ownerId == request.auth.uid ||
         isSubordinateUid(existing().ownerId) ||
+        ('routeId' in existing() && isAccessibleRouteId(existing().routeId)) ||
         isAdmin()
       );
       allow list: if isActiveUser() && (
         resource.data.ownerId == request.auth.uid ||
         isSubordinateUid(resource.data.ownerId) ||
+        ('routeId' in resource.data && isAccessibleRouteId(resource.data.routeId)) ||
         isAdmin()
       );
 
-      allow create: if isActiveUser() &&
-        isValidId(dealerId) &&
+      allow create: if isValidId(dealerId) &&
         isValidDealer(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (
-          incoming().routeId == ''
-            ? (
-                incoming().hqId == '' ||
-                existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId))
-              )
-            : (
-                existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId)) &&
-                existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId)) &&
-                (
-                  getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId == request.auth.uid ||
-                  getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid ||
-                  (
-                    isSupervisorUser() &&
-                    (
-                      isSubordinateUid(getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId) ||
-                      isSubordinateUid(getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)
-                    )
-                  ) ||
-                  isAdmin()
-                )
-              )
-        );
+        canCreateDealer();
 
-      allow update: if isActiveUser() &&
-        isValidId(dealerId) &&
-        isValidDealer(incoming()) &&
+      allow update: if isValidId(dealerId) && (
         (
-          incoming().ownerId == existing().ownerId ||
-          isAdmin() ||
           (
-            isSupervisorUser() &&
-            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
-            (incoming().ownerId == request.auth.uid || isSubordinateUid(incoming().ownerId))
-          )
-        ) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          incoming().routeId == '' ||
-          (
-            exists(/databases/$(database)/documents/routes/$(incoming().routeId)) &&
+            isValidDealerFieldUpdate(incoming(), existing()) ||
             (
-              isAdmin() ||
-              get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId == request.auth.uid ||
-              get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid ||
-              (
-                isSupervisorUser() &&
-                (
-                  isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.ownerId) ||
-                  isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)
-                )
-              )
+              isValidDealer(incoming()) &&
+              (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
             )
-          )
-        ) &&
-        (incoming().hqId == '' || exists(/databases/$(database)/documents/hqs/$(incoming().hqId))) &&
-        (
-          isAdmin() ||
-          (
-            existing().ownerId == request.auth.uid &&
-            incoming().ownerId == existing().ownerId &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'contactName', 'phone', 'email', 'city', 'address',
-              'latitude', 'longitude',
-              'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
-              'visitCadenceDays', 'productIds', 'notes', 'updatedAt'
-            ])
-          ) ||
-          (
-            isSupervisorUser() &&
-            (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'contactName', 'phone', 'email', 'city', 'address',
-              'latitude', 'longitude',
-              'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus',
-              'visitCadenceDays', 'productIds', 'notes', 'ownerId', 'updatedAt'
-            ])
-          )
-        );
+          ) &&
+          canUpdateDealer()
+        ) ||
+        isAdminOwnershipTransfer()
+      );
 
       allow delete: if isActiveUser() && isValidId(dealerId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
@@ -876,15 +1255,26 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
-        (incoming().routeId == '' || existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))) &&
-        (incoming().hqId == '' || existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId))) &&
+        (incoming().routeId == '' || exists(/databases/$(database)/documents/routes/$(incoming().routeId)) || existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))) &&
         (
-          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId ||
-          isAdmin()
+          incoming().hqId == '' ||
+          exists(/databases/$(database)/documents/hqs/$(incoming().hqId)) ||
+          existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId)) ||
+          (
+            exists(/databases/$(database)/documents/dealers/$(incoming().dealerId)) &&
+            'hqId' in get(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data &&
+            get(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.hqId == incoming().hqId
+          )
+        ) &&
+        (
+          isAdmin() ||
+          getAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId)).data.ownerId == incoming().ownerId
         );
 
       allow update: if isActiveUser() &&
-        isValidId(visitId) &&
+        isValidId(visitId) && (
+          isAdminOwnershipTransfer() ||
+          (
         isValidVisit(incoming()) &&
         (incoming().ownerId == existing().ownerId || isAdmin()) &&
         incoming().dealerId == existing().dealerId &&
@@ -945,6 +1335,8 @@ service cloud.firestore {
               'updatedAt'
             ])
           )
+        )
+          )
         );
 
       allow delete: if isActiveUser() && isValidId(visitId) && (
@@ -979,7 +1371,9 @@ service cloud.firestore {
         );
 
       allow update: if isActiveUser() &&
-        isValidId(followUpId) &&
+        isValidId(followUpId) && (
+          isAdminOwnershipTransfer() ||
+          (
         isValidFollowUp(incoming()) &&
         (incoming().ownerId == existing().ownerId || isAdmin()) &&
         incoming().dealerId == existing().dealerId &&
@@ -992,6 +1386,8 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'completed', 'completedDate', 'updatedAt'
             ])
+          )
+        )
           )
         );
 

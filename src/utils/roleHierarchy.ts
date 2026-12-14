@@ -1,6 +1,7 @@
-import { CanonicalRole, Route, UserProfile, UserRole, Visit } from '../types';
+import { CanonicalRole, Dealer, Route, UserProfile, UserRole, Visit } from '../types';
 
 export const CANONICAL_ROLES: CanonicalRole[] = ['MR', 'ASM', 'ZSM', 'ADMIN'];
+export const ASSIGNABLE_FIELD_ROLES: CanonicalRole[] = ['MR', 'ASM', 'ZSM'];
 
 export const ALL_VALID_USER_ROLES: UserRole[] = [
   'MR',
@@ -48,7 +49,7 @@ export const ROLE_META: Record<CanonicalRole, RoleMeta> = {
     adminAccess: 'No',
     territoryAccess: 'Own & Reporting MRs\' Routes',
     description:
-      'Supervises area MRs, selects own or reporting MR routes, adds/edits subordinate orders, views subordinate live GPS locations in Field Map, monitors reports, and schedules visits for self or MRs.',
+      'Supervises area MRs, adds and edits dealers across own and reporting MR routes with no beat restrictions, adds/edits subordinate orders, views subordinate live GPS locations in Field Map, monitors reports, and schedules visits for self or MRs.',
   },
   ZSM: {
     role: 'ZSM',
@@ -60,7 +61,7 @@ export const ROLE_META: Record<CanonicalRole, RoleMeta> = {
     adminAccess: 'No',
     territoryAccess: 'Zone Routes (Own, ASMs & MRs)',
     description:
-      'Leads a zone across ASMs and MRs with selectable subordinate routes, subordinate order add/edit rights, live subordinate GPS tracking in Field Map, multi-level reporting, and visit scheduling.',
+      'Leads a zone across ASMs and MRs with unrestricted dealer add/edit on own and subordinate routes, subordinate order add/edit rights, live subordinate GPS tracking in Field Map, multi-level reporting, and visit scheduling.',
   },
   ADMIN: {
     role: 'ADMIN',
@@ -72,7 +73,7 @@ export const ROLE_META: Record<CanonicalRole, RoleMeta> = {
     adminAccess: 'Full Admin Console',
     territoryAccess: 'All HQs, Routes & Users',
     description:
-      'Full workspace control over roles, reporting hierarchy, live team GPS tracking in Field Map, products, HQs, routes, reports, and settings.',
+      'Full workspace control over roles, reporting hierarchy, unrestricted dealer add/edit across all routes, live team GPS tracking in Field Map, products, HQs, routes, reports, and settings.',
   },
 };
 
@@ -444,6 +445,88 @@ export function getSelectableRoutesForUser(
     if (assigneeDiff !== 0) return assigneeDiff;
     return (a.code || a.name).localeCompare(b.code || b.name);
   });
+}
+
+/**
+ * Returns all routes on which `actor` can add or edit dealers, with NO beat-day,
+ * active-daily-route, or paused-status restriction:
+ * - ADMIN: every route in the organization
+ * - ZSM / ASM: all routes mapped to self OR any direct/transitive subordinate
+ * - MR: routes mapped to self
+ */
+export function getDealerAssignableRoutes(
+  actor: UserProfile | null | undefined,
+  routes: Route[],
+  users: UserProfile[],
+  isAdminOverride = false
+): Route[] {
+  return getSelectableRoutesForUser(actor, routes, users, isAdminOverride);
+}
+
+/**
+ * Checks whether `actor` can edit an existing dealer (with no beat/day restriction):
+ * - ADMIN: any dealer
+ * - ZSM / ASM: any dealer owned by self/subordinate OR mapped to a route of self/subordinate
+ * - MR: any dealer owned by self OR mapped to own route
+ */
+export function canManageDealer(
+  actor: UserProfile | null | undefined,
+  dealer: Pick<Dealer, 'ownerId' | 'routeId'> | null | undefined,
+  routes: Route[],
+  users: UserProfile[],
+  isAdminOverride = false
+): boolean {
+  if (!actor || !dealer) return false;
+  if (isAdminOverride || isAdminRole(actor)) return true;
+  if (dealer.ownerId === actor.uid) return true;
+
+  const supervisor = isSupervisorRole(actor);
+  const subIds = supervisor ? new Set(getSubordinateIds(actor.uid, users)) : new Set<string>();
+  if (dealer.ownerId && subIds.has(dealer.ownerId)) return true;
+
+  if (dealer.routeId) {
+    const matchedRoute = routes.find((r) => r.id === dealer.routeId);
+    if (matchedRoute && canSelectRoute(actor, matchedRoute, users, isAdminOverride)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const VALID_OWNER_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+/**
+ * Resolves the canonical Firestore `ownerId` when creating or updating a dealer
+ * on an optional route so Admin, ZSM, ASM, and MR writes always satisfy ownership rules.
+ */
+export function resolveDealerOwnerForRoute(params: {
+  actorUid: string;
+  route?: Pick<Route, 'assignedUserId' | 'ownerId'> | null;
+  existingOwnerId?: string | null;
+  accessibleUidSet: Set<string>;
+  isAdmin: boolean;
+}): string {
+  const { actorUid, route, existingOwnerId, accessibleUidSet, isAdmin } = params;
+  const rawAssignee = (route?.assignedUserId ?? '').trim();
+  const validAssignee = VALID_OWNER_ID_REGEX.test(rawAssignee) ? rawAssignee : '';
+  const rawRouteOwner = (route?.ownerId ?? '').trim();
+  const validRouteOwner = VALID_OWNER_ID_REGEX.test(rawRouteOwner) ? rawRouteOwner : '';
+  const rawExisting = (existingOwnerId ?? '').trim();
+  const validExisting = VALID_OWNER_ID_REGEX.test(rawExisting) ? rawExisting : '';
+
+  if (isAdmin) {
+    return validAssignee || validExisting || actorUid;
+  }
+  if (validAssignee && (validAssignee === actorUid || accessibleUidSet.has(validAssignee))) {
+    return validAssignee;
+  }
+  if (validRouteOwner && (validRouteOwner === actorUid || accessibleUidSet.has(validRouteOwner))) {
+    return validRouteOwner;
+  }
+  if (validExisting && (validExisting === actorUid || accessibleUidSet.has(validExisting))) {
+    return validExisting;
+  }
+  return actorUid;
 }
 
 export interface HierarchyTreeNode {

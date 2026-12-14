@@ -1,12 +1,24 @@
-import { initializeApp } from 'firebase/app';
+import { FirebaseApp, getApps, initializeApp } from 'firebase/app';
 import {
+  Auth,
   GoogleAuthProvider,
   UserCredential,
+  createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
+  inMemoryPersistence,
+  setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
+  signOut,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  employeeIdToAuthEmail,
+  isEmployeeAuthEmail,
+  normalizeEmployeeId,
+} from './utils/employeeAuth';
 
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
@@ -15,14 +27,27 @@ export const WORKSPACE_SCOPES = [
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
-export const basicGoogleProvider = new GoogleAuthProvider();
-basicGoogleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const googleProvider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
   googleProvider.addScope(scope);
 }
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export const adminGoogleProvider = new GoogleAuthProvider();
+adminGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
+function getSecondaryApp(name: string): FirebaseApp {
+  const existing = getApps().find((candidate) => candidate.name === name);
+  return existing ?? initializeApp(firebaseConfig, name);
+}
+
+async function getIsolatedAuth(name: string): Promise<Auth> {
+  const secondaryApp = getSecondaryApp(name);
+  const secondaryAuth = getAuth(secondaryApp);
+  await setPersistence(secondaryAuth, inMemoryPersistence);
+  return secondaryAuth;
+}
 
 // In-memory only cache for Google Workspace OAuth access token (never persisted to storage)
 let cachedWorkspaceAccessToken: string | null = null;
@@ -35,18 +60,147 @@ export function clearWorkspaceAccessToken(): void {
   cachedWorkspaceAccessToken = null;
 }
 
-export async function signInWithGoogle(): Promise<UserCredential> {
-  return signInWithPopup(auth, basicGoogleProvider);
+/**
+ * Authenticates an authorized employee using their Admin-issued Employee ID and password.
+ * Resolves the active Auth revision via /employeeLogins/{employeeId} (falling back to rev 0)
+ * so password regeneration and re-activation work seamlessly.
+ * Email-based login is strictly rejected before hitting Firebase Auth.
+ */
+export async function signInWithEmployeeId(
+  employeeId: string,
+  password: string
+): Promise<UserCredential> {
+  const normalizedId = normalizeEmployeeId(employeeId);
+  const fallbackEmail = employeeIdToAuthEmail(normalizedId, 0);
+  let resolvedAuthEmail = fallbackEmail;
+
+  try {
+    const dirSnap = await getDoc(doc(db, 'employeeLogins', normalizedId));
+    if (dirSnap.exists()) {
+      const candidate = dirSnap.data()?.authEmail;
+      if (typeof candidate === 'string' && isEmployeeAuthEmail(candidate)) {
+        resolvedAuthEmail = candidate.trim().toLowerCase();
+      }
+    }
+  } catch {
+    // Fall back to base revision 0 if the directory doc is unreachable or absent
+  }
+
+  return signInWithEmailAndPassword(auth, resolvedAuthEmail, password);
 }
 
+/**
+ * Authenticates an Administrator via Google Sign-In on the dedicated Admin Login page.
+ * Database verification (users/{uid} role == ADMIN and status != blocked) is enforced
+ * immediately after sign-in and by Firestore security rules.
+ */
+export async function signInAdminWithGoogle(): Promise<UserCredential> {
+  return signInWithPopup(auth, adminGoogleProvider);
+}
+
+export interface ProvisionedEmployeeAuth {
+  uid: string;
+  authEmail: string;
+  revision: number;
+}
+
+/**
+ * Provisions a new employee's Firebase Auth credentials via an isolated in-memory
+ * secondary Firebase App instance so the signed-in Admin session is never interrupted.
+ * Automatically steps to the next revision (.r1, .r2, ...) if an earlier Auth alias
+ * is already registered (e.g. during legacy re-activation or password regeneration).
+ * If an optional `onAuthCreated` callback throws (e.g. Firestore write failure), the
+ * newly created Auth user is deleted automatically so the revision is never leaked.
+ */
+export async function provisionEmployeeAuthAccount(
+  employeeId: string,
+  password: string,
+  onAuthCreated?: (provisioned: ProvisionedEmployeeAuth) => Promise<void>,
+  options?: { minRevision?: number; maxAttempts?: number }
+): Promise<ProvisionedEmployeeAuth> {
+  const startRevision = Math.max(0, Math.floor(options?.minRevision ?? 0));
+  const maxAttempts = Math.max(1, Math.min(50, Math.floor(options?.maxAttempts ?? 25)));
+  const provisioningAuth = await getIsolatedAuth('admin-user-provisioning');
+
+  try {
+    let credential: UserCredential | null = null;
+    let authEmail = '';
+    let revision = startRevision;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      revision = startRevision + attempt;
+      authEmail = employeeIdToAuthEmail(employeeId, revision);
+      try {
+        credential = await createUserWithEmailAndPassword(
+          provisioningAuth,
+          authEmail,
+          password
+        );
+        break;
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (code === 'auth/email-already-in-use' && attempt < maxAttempts - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!credential) {
+      throw new Error('Could not allocate an available credential slot for this Employee ID.');
+    }
+
+    const result: ProvisionedEmployeeAuth = {
+      uid: credential.user.uid,
+      authEmail,
+      revision,
+    };
+
+    if (onAuthCreated) {
+      try {
+        await onAuthCreated(result);
+      } catch (callbackErr) {
+        try {
+          await deleteUser(credential.user);
+        } catch {
+          // Ignore rollback cleanup failure
+        }
+        throw callbackErr;
+      }
+    }
+    return result;
+  } finally {
+    try {
+      await signOut(provisioningAuth);
+    } catch {
+      // Ignore secondary auth sign-out errors
+    }
+  }
+}
+
+/**
+ * Authorizes optional Google Sheets OAuth on an isolated secondary Firebase Auth instance
+ * so the Admin's Employee ID session remains active and untouched.
+ */
 export async function signInWithGoogleWorkspace(): Promise<{
-  credential: UserCredential;
   accessToken: string | null;
 }> {
-  const credential = await signInWithPopup(auth, googleProvider);
-  const oauthCred = GoogleAuthProvider.credentialFromResult(credential);
-  cachedWorkspaceAccessToken = oauthCred?.accessToken ?? null;
-  return { credential, accessToken: cachedWorkspaceAccessToken };
+  const sheetsAuth = await getIsolatedAuth('google-workspace-sheets');
+  try {
+    const credential = await signInWithPopup(sheetsAuth, googleProvider);
+    const oauthCred = GoogleAuthProvider.credentialFromResult(credential);
+    cachedWorkspaceAccessToken = oauthCred?.accessToken ?? null;
+    return { accessToken: cachedWorkspaceAccessToken };
+  } finally {
+    try {
+      await signOut(sheetsAuth);
+    } catch {
+      // Ignore secondary auth sign-out errors
+    }
+  }
 }
 
 export enum OperationType {
@@ -73,12 +227,14 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+  diagnostics?: Record<string, unknown>;
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  diagnostics?: Record<string, unknown>
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
@@ -96,6 +252,7 @@ export function handleFirestoreError(
     },
     operationType,
     path,
+    ...(diagnostics ? { diagnostics } : {}),
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));

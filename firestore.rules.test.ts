@@ -36,19 +36,24 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(rules.includes('isValidVisit('));
   assert.ok(rules.includes('isValidFollowUp('));
 
-  // 2. Email verification gate & no unverified admin spoofing
-  assert.ok(rules.includes('request.auth.token.email_verified == true'));
+  // 2. Employee ID password-only auth gate (blocks Google & personal email login)
+  assert.ok(rules.includes('function isPasswordAuth()'));
+  assert.ok(rules.includes("request.auth.token.firebase.sign_in_provider == 'password'"));
+  assert.ok(rules.includes("@emp\\\\.sangamfieldline\\\\.app$"));
 
-  // 3. Role self-escalation prevention
-  assert.ok(rules.includes("incoming().role in ['MR', 'rep']"));
+  // 3. Role self-escalation prevention & no unauthorized self-registration or client Admin bootstrap
   assert.ok(rules.includes('incoming().role == existing().role'));
+  assert.ok(rules.includes('allow create: if false;'));
 
   // 4. No blanket allow list: if isSignedIn()
   assert.ok(!/allow\s+(read|list)\s*:\s*if\s+isSignedIn\(\)\s*;/.test(rules));
 
   // 5. Relational existsAfter checks for HQ -> Route -> Dealer -> Visit / FollowUp
   assert.ok(rules.includes('existsAfter(/databases/$(database)/documents/hqs/$(incoming().hqId))'));
-  assert.ok(rules.includes('existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))'));
+  assert.ok(
+    rules.includes('existsAfter(/databases/$(database)/documents/routes/$(incoming().routeId))') ||
+      rules.includes('existsAfter(/databases/$(database)/documents/routes/$(data.routeId))')
+  );
   assert.ok(rules.includes('existsAfter(/databases/$(database)/documents/dealers/$(incoming().dealerId))'));
 
   // 6. Terminal state locking on visits
@@ -83,25 +88,25 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(rules.includes('data.longitude >= -180 && data.longitude <= 180'));
   assert.ok(rules.includes('isValidOptionalGps(data)'));
 
-  // 13. User blocking & admin pre-registration invites enforcement
+  // 13. User blocking & admin-only user provisioning enforcement
   assert.ok(rules.includes('function isActiveUser()'));
   assert.ok(rules.includes("data.status != 'blocked'"));
   assert.ok(rules.includes('function isValidUserInvite(data, inviteId)'));
   assert.ok(rules.includes('match /userInvites/{inviteId}'));
   assert.ok(rules.includes('allow list: if isAdmin();'));
-  assert.ok(rules.includes('incoming().status == matchingInvite().status'));
-  assert.ok(rules.includes('incoming().role == matchingInvite().role'));
+  assert.ok(rules.includes('function isValidAuthConfig(data)'));
+  assert.ok(rules.includes('match /system/{configId}'));
   const usersBlock = rules.slice(
     rules.indexOf('match /users/{userId}'),
     rules.indexOf('match /userInvites/{inviteId}')
   );
   assert.ok(
-    usersBlock.includes("'displayName', 'updatedAt'") &&
+    usersBlock.includes("'displayName', 'contactEmail', 'mobile', 'updatedAt'") &&
       usersBlock.includes("'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters'") &&
       usersBlock.includes("'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'") &&
       !usersBlock.includes("'hqId', 'hqName', 'assignedRouteIds'") &&
       !usersBlock.includes("'status', 'updatedAt'"),
-    'Self-update hasOnly in /users/{userId} must only allow displayName, lastKnown GPS, or dailyRoute fields plus updatedAt'
+    'Self-update hasOnly in /users/{userId} must only allow displayName/contactEmail/mobile, lastKnown GPS, or dailyRoute fields plus updatedAt'
   );
   assert.ok(
     rules.includes('function isValidOptionalDailyRoute(data)') &&
@@ -116,8 +121,8 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     'User profile validation must enforce bounded paired lastKnownLat/lastKnownLng coordinates'
   );
   assert.ok(
-    usersBlock.includes("incoming().hqId == '' || isFieldRole(incoming().role)"),
-    'Users collection must restrict HQ assignment to field roles (MR, ASM, ZSM, rep)'
+    usersBlock.includes('isFieldRole(incoming().role)'),
+    'Users collection must restrict new user creation and HQ assignment to field roles (MR, ASM, ZSM, rep)'
   );
 
   const invitesBlock = rules.slice(
@@ -125,8 +130,8 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     rules.indexOf('match /hqs/{hqId}')
   );
   assert.ok(
-    invitesBlock.includes("incoming().hqId == '' || isFieldRole(incoming().role)"),
-    'User invites must restrict HQ assignment to field roles (MR, ASM, ZSM, rep)'
+    invitesBlock.includes('isFieldRole(incoming().role)'),
+    'User invites must restrict role to field roles (MR, ASM, ZSM, rep)'
   );
 
   // 14. Admin-only HQ & Route management and Field-Role-only Route assignment
@@ -157,21 +162,16 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     rules.indexOf('match /dealers/{dealerId}'),
     rules.indexOf('match /visits/{visitId}')
   );
-  assert.ok(dealersBlock.includes('allow create: if isActiveUser() &&'));
-  assert.ok(dealersBlock.includes('allow update: if isActiveUser() &&'));
-  assert.ok(dealersBlock.includes("incoming().routeId == ''"));
+  assert.ok(dealersBlock.includes('allow create: if isValidId(dealerId) &&') && dealersBlock.includes('canCreateDealer()'));
+  assert.ok(dealersBlock.includes('allow update: if isValidId(dealerId) &&') && dealersBlock.includes('canUpdateDealer()'));
+  assert.ok(rules.includes("data.routeId == ''"));
   assert.ok(
-    dealersBlock.includes(
-      'getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid'
-    )
+    rules.includes("('assignedUserId' in rt && rt.assignedUserId == request.auth.uid)") &&
+      rules.includes('function canCreateDealer()') &&
+      rules.includes('function canUpdateDealer()')
   );
   assert.ok(
-    dealersBlock.includes(
-      'get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId == request.auth.uid'
-    )
-  );
-  assert.ok(
-    dealersBlock.includes(
+    rules.includes(
       "'routeId', 'routeName', 'hqId', 'hqName', 'tier', 'creditStatus'"
     )
   );
@@ -190,7 +190,7 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.ok(rules.includes('function isValidProductIdList(arr)'));
   assert.ok(rules.includes('arr.size() <= 50'));
   assert.ok(rules.includes('function isValidProduct(data)'));
-  assert.ok(dealersBlock.includes("'productIds'"));
+  assert.ok(rules.includes("'productIds'") && dealersBlock.includes('canUpdateDealer()'));
   const productsBlock = rules.slice(
     rules.indexOf('match /products/{productId}'),
     rules.indexOf('match /visits/{visitId}')
@@ -284,12 +284,11 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     'Users daily route action must allow ZSM/ASM supervisors to select routes assigned to their subordinates'
   );
   assert.ok(
-    dealersBlock.includes(
-      'isSubordinateUid(getAfter(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)'
-    ) &&
-      dealersBlock.includes(
-        'isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().routeId)).data.assignedUserId)'
-      ),
+    rules.includes('function isAccessibleRouteData(rt)') &&
+      rules.includes("('assignedUserId' in rt && isSubordinateUid(rt.assignedUserId))") &&
+      rules.includes('function canFieldUserCreateDealerOnRoute(data, selfDoc)') &&
+      dealersBlock.includes('canCreateDealer()') &&
+      dealersBlock.includes('canUpdateDealer()'),
     'Dealers create/update rules must allow ZSM/ASM supervisors to select routes assigned to their subordinates'
   );
 
@@ -321,5 +320,115 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
       rules.includes('isOptionalIsoMonth(data.monthlyArchiveLastMonth)'),
     'firestore.rules must strictly validate monthlyArchive* fields on /settings/workspace'
   );
+
+  // 29. Dealer create/update rules guard supervisorIds list type, separate pure-static isValidDealer from single-fetch RBAC, and allow route-matched hqId even if HQ was later deleted
+  assert.ok(
+    rules.includes('target.supervisorIds is list'),
+    'isSubordinateUserDoc must guard supervisorIds is list before membership check'
+  );
+  assert.ok(
+    rules.includes('function isHqValidForDealer(data, rt, selfDoc, admin)') &&
+      rules.includes('function canNonRootCreateDealer(data)') &&
+      rules.includes('function canNonRootUpdateDealer(data, prev)'),
+    'canCreateDealer/canUpdateDealer must short-circuit admin and self ownership via lazy helper functions with no eager let DB reads'
+  );
+  assert.ok(
+    rules.includes("(rt != null && 'hqId' in rt && rt.hqId == data.hqId)"),
+    'Dealers create/update rules must allow route-matched hqId even if an admin later removed the parent HQ document'
+  );
+
+  // 30. Route-mapped dealer read/edit access for ZSM, ASM, and route owners regardless of stale dealer ownerId or beat
+  assert.ok(
+    rules.includes('function isAccessibleRouteId(routeId)') &&
+      rules.includes('function canUpdateDealer()') &&
+      dealersBlock.includes('canUpdateDealer()') &&
+      dealersBlock.includes("('routeId' in existing() && isAccessibleRouteId(existing().routeId))") &&
+      dealersBlock.includes("('routeId' in resource.data && isAccessibleRouteId(resource.data.routeId))"),
+    'Dealers get, list, and update rules must allow access to dealers on routes mapped to self or subordinates'
+  );
+
+  // 31. Employee ID + mobile number validation and immutable one-time primary Admin bootstrap lock
+  const systemBlock = rules.slice(
+    rules.indexOf('match /system/{configId}'),
+    rules.indexOf('match /users/{userId}')
+  );
+  assert.ok(
+    rules.includes('function isValidEmployeeIdValue(val)') &&
+      rules.includes('function isValidOptionalContactEmail(val)') &&
+      rules.includes("'uid', 'employeeId', 'mobile', 'contactEmail', 'displayName'") &&
+      rules.includes("data.mobile is string && data.mobile.size() <= 20") &&
+      rules.includes("val.matches('^[^ @]+@[^ @]+\\\\.[^ @]+$')"),
+    'UserProfile rules must validate employeeId, mobile, and optional contactEmail fields'
+  );
+  assert.ok(
+    systemBlock.includes("configId == 'authConfig'") &&
+      systemBlock.includes('allow list: if false;') &&
+      systemBlock.includes('allow create: if false;') &&
+      systemBlock.includes('allow update: if false;') &&
+      systemBlock.includes('allow delete: if false;'),
+    '/system/authConfig must be read-only with client bootstrap permanently locked'
+  );
+
+  // 32. Self-profile contactEmail/mobile updates allowed without allowing self-modification of employeeId/role/status
+  assert.ok(
+    usersBlock.includes("'displayName', 'contactEmail', 'mobile', 'updatedAt'") &&
+      !usersBlock.includes("'displayName', 'employeeId'"),
+    'Users can update their own contactEmail and mobile profile data without escalating employeeId, role, or status'
+  );
+
+  // 33. Admin-only ownership transfer and legacy user field patch helpers are strictly bounded and admin-gated
+  assert.ok(
+    rules.includes('function isAdminOwnershipTransfer()') &&
+      rules.includes("incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'updatedAt'])") &&
+      rules.includes('function isValidAdminUserFieldPatch(userId)'),
+    'Admin ownership migration and legacy user field patches must remain strictly admin-only and field-bounded'
+  );
+
+  // 34. Non-PII /employeeLogins/{employeeId} lookup prevents enumeration (allow list: if false) and restricts writes to Admin
+  const dirBlock = rules.slice(
+    rules.indexOf('match /employeeLogins/{employeeId}'),
+    rules.indexOf('match /users/{userId}')
+  );
+  assert.ok(
+    dirBlock.includes('allow get: if isValidEmployeeIdValue(employeeId);') &&
+      dirBlock.includes('allow list: if false;') &&
+      dirBlock.includes('allow create, update: if isAdmin() &&') &&
+      dirBlock.includes('isValidEmployeeLoginDirectory(incoming(), employeeId)'),
+    '/employeeLogins/{employeeId} must forbid listing and restrict writes to verified Admins only'
+  );
+
+  // 35. Database-verified Google Admin sign-in (with email_verified == true) and strict prohibition on adding/promoting new Admins
+  assert.ok(
+    rules.includes('function isVerifiedGoogleAuth()') &&
+      rules.includes("request.auth.token.firebase.sign_in_provider == 'google.com'") &&
+      rules.includes('request.auth.token.email_verified == true') &&
+      rules.includes('function isDatabaseVerifiedGoogleAdmin()') &&
+      usersBlock.includes('isAdmin() &&\n            isFieldRole(incoming().role)') &&
+      usersBlock.includes("(!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role)))"),
+    'Google login must require email_verified + database Admin verification, and creating/promoting new Admins must be forbidden'
+  );
+  // 36. Low-read ZSM/ASM dealer create & edit hardening (lazy route-first helpers with zero eager let DB reads keep ZSM/ASM writes strictly under Firestore 10-call limits)
+  assert.ok(
+    rules.includes('function getUserDataOrNull(uid)') &&
+      rules.includes('function getRouteDataOrNull(routeId)') &&
+      rules.includes('function isDirectReportOfSelf(uid)') &&
+      rules.includes('function canFieldUserCreateDealerOnRoute(data, selfDoc)') &&
+      rules.includes('function canFieldUserUpdateDealerOnRoute(data, prev, selfDoc)') &&
+      rules.includes("rt.assignedUserId == data.ownerId &&\n            isSubordinateUid(data.ownerId)") &&
+      rules.includes("let sameRoute = 'routeId' in prev && prev.routeId != '' && prev.routeId == data.routeId;") &&
+      dealersBlock.includes("(!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)"),
+    'Rules must use lazy short-circuiting route-first helpers so ZSM/ASM dealer writes stay strictly under Firestore 10-call limits'
+  );
+
+  // 37. Legacy-safe changed-field dealer update validator (validates every modified field and forbids createdAt/shadow-key mutation without rejecting untouched legacy fields)
+  assert.ok(
+    rules.includes('function isValidDealerFieldUpdate(data, prev)') &&
+      rules.includes("!('createdAt' in changed)") &&
+      dealersBlock.includes('isValidDealerFieldUpdate(incoming(), existing())'),
+    'Dealers update rule must validate changed fields via isValidDealerFieldUpdate so edits on older dealer records never fail on untouched legacy fields'
+  );
 });
+
+
+
 
