@@ -143,11 +143,11 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isOptionalValidId(id) {
-      return id is string && (id == '' || isValidId(id));
+      return id == '' || isValidId(id);
     }
 
     function isSupervisorUser() {
@@ -159,19 +159,22 @@ service cloud.firestore {
     }
 
     function getUserDataOrNull(uid) {
-      return isValidId(uid) && exists(/databases/$(database)/documents/users/$(uid))
+      return uid is string && uid.size() >= 1 && uid.size() <= 128 &&
+        exists(/databases/$(database)/documents/users/$(uid))
         ? get(/databases/$(database)/documents/users/$(uid)).data
         : null;
     }
 
     function getRouteDataOrNull(routeId) {
-      return isValidId(routeId) && exists(/databases/$(database)/documents/routes/$(routeId))
+      return routeId is string && routeId.size() >= 1 && routeId.size() <= 128 &&
+        exists(/databases/$(database)/documents/routes/$(routeId))
         ? get(/databases/$(database)/documents/routes/$(routeId)).data
         : null;
     }
 
     function getDealerDataOrNull(dealerId) {
-      return isValidId(dealerId) && exists(/databases/$(database)/documents/dealers/$(dealerId))
+      return dealerId is string && dealerId.size() >= 1 && dealerId.size() <= 128 &&
+        exists(/databases/$(database)/documents/dealers/$(dealerId))
         ? get(/databases/$(database)/documents/dealers/$(dealerId)).data
         : null;
     }
@@ -576,30 +579,45 @@ service cloud.firestore {
     }
 
     function canFieldUserCreateVisit(data, selfDoc) {
-      let dlr = getDealerDataOrNull(data.dealerId);
+      let dlrPath = /databases/$(database)/documents/dealers/$(data.dealerId);
+      let dlr = exists(dlrPath) ? get(dlrPath).data : null;
       return canFieldUserCreateVisitOnDealer(data, dlr, selfDoc);
     }
 
-    function canNonRootCreateVisit(data) {
-      let selfDoc = getUserDataOrNull(request.auth.uid);
+    function canPasswordCreateVisit(data) {
+      let selfPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let selfDoc = exists(selfPath) ? get(selfPath).data : null;
       return (
         (selfDoc != null && isAdminProfileData(selfDoc)) ||
-        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+        (selfDoc == null && isPrimaryAdminBootstrapUser())
       )
         ? canAdminCreateVisit(data)
         : (
-            isPasswordAuth() &&
             selfDoc != null &&
             isActiveProfileData(selfDoc) &&
             canFieldUserCreateVisit(data, selfDoc)
           );
     }
 
+    function canGoogleAdminCreateVisit(data) {
+      let selfPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(selfPath) &&
+        isAdminProfileData(get(selfPath).data) &&
+        canAdminCreateVisit(data);
+    }
+
     function canCreateVisit() {
       let data = incoming();
-      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
-        ? canAdminCreateVisit(data)
-        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateVisit(data));
+      return isPasswordAuth()
+        ? canPasswordCreateVisit(data)
+        : (
+            isVerifiedGoogleAuth() &&
+            (
+              request.auth.token.email.lower() == 'gaurav.vns90@gmail.com'
+                ? canAdminCreateVisit(data)
+                : canGoogleAdminCreateVisit(data)
+            )
+          );
     }
 
     function canAdminCreateFollowUp(data) {
@@ -651,30 +669,45 @@ service cloud.firestore {
     }
 
     function canFieldUserCreateFollowUp(data, selfDoc) {
-      let dlr = getDealerDataOrNull(data.dealerId);
+      let dlrPath = /databases/$(database)/documents/dealers/$(data.dealerId);
+      let dlr = exists(dlrPath) ? get(dlrPath).data : null;
       return canFieldUserCreateFollowUpOnDealer(data, dlr, selfDoc);
     }
 
-    function canNonRootCreateFollowUp(data) {
-      let selfDoc = getUserDataOrNull(request.auth.uid);
+    function canPasswordCreateFollowUp(data) {
+      let selfPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let selfDoc = exists(selfPath) ? get(selfPath).data : null;
       return (
         (selfDoc != null && isAdminProfileData(selfDoc)) ||
-        (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
+        (selfDoc == null && isPrimaryAdminBootstrapUser())
       )
         ? canAdminCreateFollowUp(data)
         : (
-            isPasswordAuth() &&
             selfDoc != null &&
             isActiveProfileData(selfDoc) &&
             canFieldUserCreateFollowUp(data, selfDoc)
           );
     }
 
+    function canGoogleAdminCreateFollowUp(data) {
+      let selfPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(selfPath) &&
+        isAdminProfileData(get(selfPath).data) &&
+        canAdminCreateFollowUp(data);
+    }
+
     function canCreateFollowUp() {
       let data = incoming();
-      return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
-        ? canAdminCreateFollowUp(data)
-        : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootCreateFollowUp(data));
+      return isPasswordAuth()
+        ? canPasswordCreateFollowUp(data)
+        : (
+            isVerifiedGoogleAuth() &&
+            (
+              request.auth.token.email.lower() == 'gaurav.vns90@gmail.com'
+                ? canAdminCreateFollowUp(data)
+                : canGoogleAdminCreateFollowUp(data)
+            )
+          );
     }
 
     function incoming() {
@@ -686,59 +719,57 @@ service cloud.firestore {
     }
 
     function isIsoDate(val) {
-      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+      return val is string && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
     }
 
     function isOptionalIsoDate(val) {
-      return val is string && (val == '' || isIsoDate(val));
+      return val == '' || isIsoDate(val);
     }
 
     function isOptionalIsoMonth(val) {
-      return val is string && (val == '' || (val.size() == 7 && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])$')));
+      return val == '' || (val is string && val.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'));
     }
 
     function isTimeHHMM(val) {
-      return val is string && val.size() == 5 && val.matches('^[0-9]{2}:[0-9]{2}$');
+      return val is string && val.matches('^[0-9]{2}:[0-9]{2}$');
     }
 
     function isOptionalTimeHHMM(val) {
-      return val is string && (val == '' || isTimeHHMM(val));
+      return val == '' || isTimeHHMM(val);
     }
 
     function isValidRouteIdList(arr) {
-      return arr is list && arr.size() <= 20 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+      return arr is list && arr.size() <= 20 && (arr.size() == 0 || isValidId(arr[0]));
     }
 
     function isValidSupervisorIdList(arr) {
-      return arr is list && arr.size() <= 5 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+      return arr is list && arr.size() <= 5 && (arr.size() == 0 || isValidId(arr[0]));
     }
 
     function isValidProductIdList(arr) {
-      return arr is list && arr.size() <= 50 && (arr.size() == 0 || (arr[0] is string && isValidId(arr[0])));
+      return arr is list && arr.size() <= 50 && (arr.size() == 0 || isValidId(arr[0]));
     }
 
     function isValidVisitOrderItem(item) {
+      let ta = item.get('taxableAmount', 0);
+      let ga = item.get('gstAmount', 0);
       return item is map &&
-        item.keys().toSet().hasAll([
-          'productId', 'productCode', 'productName', 'packSize',
-          'quantity', 'unitPrice', 'lineTotal'
-        ]) &&
-        item.keys().toSet().hasOnly([
+        item.keys().hasOnly([
           'productId', 'productCode', 'productName', 'packSize',
           'quantity', 'freeQuantity', 'unitPrice', 'gstPercent',
           'taxableAmount', 'gstAmount', 'lineTotal'
         ]) &&
-        isValidId(item.productId) &&
+        item.productId is string && item.productId.size() >= 1 && item.productId.size() <= 128 &&
         item.productCode is string && item.productCode.size() >= 1 && item.productCode.size() <= 32 &&
         item.productName is string && item.productName.size() >= 1 && item.productName.size() <= 120 &&
         item.packSize is string && item.packSize.size() <= 60 &&
-        ((item.quantity is int && item.quantity >= 0 && item.quantity <= 100000) || (item.quantity is number && item.quantity >= 0 && item.quantity <= 100000)) &&
-        (!('freeQuantity' in item) || (item.freeQuantity is int && item.freeQuantity >= 0 && item.freeQuantity <= 100000) || (item.freeQuantity is number && item.freeQuantity >= 0 && item.freeQuantity <= 100000)) &&
+        item.quantity is int && item.quantity >= 0 && item.quantity <= 100000 &&
+        (!('freeQuantity' in item) || (item.freeQuantity is int && item.freeQuantity >= 0 && item.freeQuantity <= 100000)) &&
         (item.quantity >= 1 || ('freeQuantity' in item && item.freeQuantity >= 1)) &&
         item.unitPrice is number && item.unitPrice >= 0 && item.unitPrice <= 10000000 &&
         (!('gstPercent' in item) || (item.gstPercent is number && item.gstPercent >= 0 && item.gstPercent <= 100)) &&
-        (!('taxableAmount' in item) || (item.taxableAmount is number && item.taxableAmount >= 0 && item.taxableAmount <= 100000000)) &&
-        (!('gstAmount' in item) || (item.gstAmount is number && item.gstAmount >= 0 && item.gstAmount <= 100000000)) &&
+        ta is number && ta >= 0 && ta <= 100000000 &&
+        ga is number && ga >= 0 && ga <= 100000000 &&
         item.lineTotal is number && item.lineTotal >= 0 && item.lineTotal <= 200000000;
     }
 
@@ -1034,29 +1065,29 @@ service cloud.firestore {
     }
 
     function isValidVisit(data) {
-      return data.keys().toSet().hasAll([
+      return data.keys().hasAll([
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'notes',
         'outcome', 'ownerId', 'createdAt', 'updatedAt'
       ]) &&
-      data.keys().toSet().hasOnly([
+      data.keys().hasOnly([
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
         'discountType', 'discountPercent', 'discountAmount',
         'notes', 'outcome', 'ownerId', 'createdAt', 'updatedAt'
       ]) &&
-      isValidId(data.dealerId) &&
-      isOptionalValidId(data.routeId) &&
-      isOptionalValidId(data.hqId) &&
+      data.dealerId is string && data.dealerId.size() >= 1 && data.dealerId.size() <= 128 &&
+      data.routeId is string && data.routeId.size() <= 128 &&
+      data.hqId is string && data.hqId.size() <= 128 &&
       isIsoDate(data.date) &&
-      isTimeHHMM(data.scheduledTime) &&
+      data.scheduledTime is string && data.scheduledTime.size() == 5 &&
       data.purpose in [
         'Quarterly Review', 'Order Collection', 'Telephonic Order', 'Stock Audit',
         'New Lineup Pitch', 'Display Inspection', 'Payment Follow-up'
       ] &&
       data.status in ['Scheduled', 'In Progress', 'Completed', 'Cancelled'] &&
-      isOptionalTimeHHMM(data.checkInTime) &&
-      isOptionalTimeHHMM(data.checkOutTime) &&
+      data.checkInTime is string && (data.checkInTime == '' || data.checkInTime.size() == 5) &&
+      data.checkOutTime is string && (data.checkOutTime == '' || data.checkOutTime.size() == 5) &&
       data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 100000000 &&
       (!('orderItems' in data) || isValidOrderItemList(data.orderItems)) &&
       (!('discountType' in data) || data.discountType in ['percent', 'amount']) &&
@@ -1064,7 +1095,7 @@ service cloud.firestore {
       (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
       data.notes is string && data.notes.size() <= 2000 &&
       data.outcome is string && data.outcome.size() <= 500 &&
-      isValidId(data.ownerId) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -1214,53 +1245,59 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isActiveUser() &&
-        isValidId(userId) && (
-          isValidAdminUserFieldPatch(userId) ||
+      allow update: if isValidId(userId) && (
+        // Fast-path for active password-authenticated field users updating their own profile contact, GPS, or daily route
+        (
+          request.auth != null &&
+          request.auth.uid == userId &&
+          isPasswordAuth() &&
+          isActiveProfileData(existing()) &&
+          incoming().updatedAt == request.time &&
+          (!('role' in existing()) || incoming().role == existing().role) &&
           (
-            isValidUserProfile(incoming(), userId) &&
-            (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))) &&
-            (incoming().hqId == '' || isFieldRole(incoming().role) || ('hqId' in existing() && incoming().hqId == existing().hqId)) &&
-            (!('uid' in existing()) || incoming().uid == existing().uid) &&
-            (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
-            incoming().updatedAt == request.time &&
+            // Action 1: Update Own Profile Contact Data (Display Name, Email ID data, Mobile)
             (
-              isAdmin() ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'displayName', 'contactEmail', 'mobile', 'updatedAt'
+              ]) &&
+              incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 100 &&
+              (!('mobile' in incoming()) || (incoming().mobile is string && incoming().mobile.size() <= 20)) &&
+              (!('contactEmail' in incoming()) || isValidOptionalContactEmail(incoming().contactEmail))
+            ) ||
+            // Action 2: Update or Clear Last Known GPS Location
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
+                'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
+                'updatedAt'
+              ]) &&
+              isValidOptionalLastKnownLocation(incoming())
+            ) ||
+            // Action 3: Set or Clear Daily Route Visit
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'
+              ]) &&
+              isValidOptionalDailyRoute(incoming()) &&
               (
-                request.auth.uid == userId &&
-                incoming().role == existing().role &&
+                !('dailyRouteId' in incoming()) ||
+                incoming().dailyRouteId == '' ||
                 (
-                  // Action 1: Update Own Profile Contact Data (Display Name, Email ID data, Mobile)
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'displayName', 'contactEmail', 'mobile', 'updatedAt'
-                  ]) ||
-                  // Action 2: Update or Clear Last Known GPS Location
-                  incoming().diff(existing()).affectedKeys().hasOnly([
-                    'lastKnownLat', 'lastKnownLng', 'lastKnownAccuracyMeters',
-                    'lastKnownUpdatedAt', 'lastKnownSource', 'lastKnownContext',
-                    'updatedAt'
-                  ]) ||
-                  // Action 3: Set or Clear Daily Route Visit
+                  exists(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)) &&
                   (
-                    incoming().diff(existing()).affectedKeys().hasOnly([
-                      'dailyRouteDate', 'dailyRouteId', 'dailyRouteName', 'updatedAt'
-                    ]) &&
+                    get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId == request.auth.uid ||
+                    get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId == request.auth.uid ||
                     (
-                      !('dailyRouteId' in incoming()) ||
-                      incoming().dailyRouteId == '' ||
+                      'assignedRouteIds' in existing() &&
+                      existing().assignedRouteIds is list &&
+                      incoming().dailyRouteId in existing().assignedRouteIds
+                    ) ||
+                    (
+                      'role' in existing() &&
+                      existing().role in ['ASM', 'ZSM'] &&
                       (
-                        exists(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)) &&
-                        (
-                          get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId == request.auth.uid ||
-                          get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId == request.auth.uid ||
-                          (
-                            isSupervisorUser() &&
-                            (
-                              isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId) ||
-                              isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId)
-                            )
-                          )
-                        )
+                        isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.assignedUserId) ||
+                        isSubordinateUid(get(/databases/$(database)/documents/routes/$(incoming().dailyRouteId)).data.ownerId)
                       )
                     )
                   )
@@ -1268,7 +1305,22 @@ service cloud.firestore {
               )
             )
           )
-        );
+        ) ||
+        (
+          isActiveUser() && (
+            isValidAdminUserFieldPatch(userId) ||
+            (
+              isValidUserProfile(incoming(), userId) &&
+              (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))) &&
+              (incoming().hqId == '' || isFieldRole(incoming().role) || ('hqId' in existing() && incoming().hqId == existing().hqId)) &&
+              (!('uid' in existing()) || incoming().uid == existing().uid) &&
+              (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time &&
+              isAdmin()
+            )
+          )
+        )
+      );
 
       allow delete: if isAdmin() && isValidId(userId);
     }

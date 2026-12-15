@@ -5367,7 +5367,16 @@ export default function App() {
         `Today's route set to ${route.code} — ${route.name}${assigneeSuffix}.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      handleFirestoreError(err, OperationType.UPDATE, path, {
+        actorRole: profile.role,
+        actorStatus: profile.status ?? null,
+        isAdmin,
+        todayIso,
+        routeId: route.id,
+        routeAssignedUserId: route.assignedUserId ?? null,
+        routeOwnerId: route.ownerId ?? null,
+        inAssignedRoutes: (profile.assignedRouteIds ?? []).includes(route.id),
+      });
     } finally {
       setSavingDailyRoute(false);
     }
