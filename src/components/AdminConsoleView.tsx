@@ -24,6 +24,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   X,
@@ -113,11 +114,18 @@ import {
   isLegacyGoogleUser,
 } from '../utils/employeeAuth';
 
+import {
+  BulkDealerImportResult,
+  BulkDealerUploadView,
+} from './BulkDealerUploadView';
+import { BulkDealerPreparedPayload } from '../utils/bulkDealerUpload';
+
 export type AdminTab =
   | 'home'
   | 'users'
   | 'roles'
   | 'assignments'
+  | 'bulk-dealers'
   | 'products'
   | 'daily'
   | 'monthly'
@@ -136,6 +144,8 @@ interface AdminConsoleViewProps {
   todayIso: string;
   dailyVisitGoal: number;
   initialTab?: AdminTab;
+  activeTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
   navKey?: number;
   users: UserProfile[];
   userInvites: UserInvite[];
@@ -219,6 +229,11 @@ interface AdminConsoleViewProps {
   onDeleteInvite: (invite: UserInvite) => Promise<void>;
   onReassignRoute: (route: Route, newUserId: string) => Promise<void>;
   onOpenNewDealer?: () => void;
+  onBulkCreateDealers?: (params: {
+    items: BulkDealerPreparedPayload[];
+    filename: string;
+    onProgress: (created: number, total: number) => void;
+  }) => Promise<BulkDealerImportResult>;
   onEditDealer?: (dealer: Dealer) => void;
   onReassignDealerRoute: (dealer: Dealer, newRouteId: string) => Promise<void>;
   onDeleteDealer: (dealer: Dealer) => Promise<void>;
@@ -265,6 +280,8 @@ export function AdminConsoleView({
   todayIso,
   dailyVisitGoal,
   initialTab,
+  activeTab: controlledActiveTab,
+  onTabChange,
   navKey,
   users,
   userInvites,
@@ -330,6 +347,7 @@ export function AdminConsoleView({
   onDeleteInvite,
   onReassignRoute,
   onOpenNewDealer,
+  onBulkCreateDealers,
   onEditDealer,
   onReassignDealerRoute,
   onDeleteDealer,
@@ -338,7 +356,14 @@ export function AdminConsoleView({
   onSelectVisit,
   onExportOrgCsv,
 }: AdminConsoleViewProps) {
-  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab ?? 'home');
+  const [internalTab, setInternalTab] = useState<AdminTab>(
+    controlledActiveTab ?? initialTab ?? 'home'
+  );
+  const activeTab = controlledActiveTab ?? internalTab;
+  const setActiveTab = (next: AdminTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [adminProductFilters, setAdminProductFilters] = useState<ProductFilters>({
     search: '',
     category: 'All',
@@ -388,10 +413,10 @@ export function AdminConsoleView({
   const [clearingAll, setClearingAll] = useState(false);
 
   useEffect(() => {
-    if (initialTab) {
-      setActiveTab(initialTab);
+    if (initialTab && controlledActiveTab === undefined) {
+      setInternalTab(initialTab);
     }
-  }, [initialTab, navKey]);
+  }, [initialTab, navKey, controlledActiveTab]);
 
   const assignableSalespeople = useMemo(
     () => filterAssignableSalespeople(users),
@@ -684,6 +709,14 @@ export function AdminConsoleView({
           description: 'Create headquarters, manage beats, and reassign salesperson routes.',
           count: `${hqs.length}/${routes.length}`,
           icon: RouteIcon,
+        },
+        {
+          id: 'bulk-dealers',
+          label: 'Bulk Upload Dealers',
+          description:
+            'Download Excel or CSV template and upload multiple dealers at once with validation.',
+          count: String(dealers.length),
+          icon: Upload,
         },
         {
           id: 'locations',
@@ -1050,6 +1083,16 @@ export function AdminConsoleView({
                   >
                     <Package className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
                     <span>Add Product</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="admin-quick-bulk-dealers-btn"
+                    onClick={() => setActiveTab('bulk-dealers')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-lg hover:border-slate-400 hover:text-slate-900 transition-colors whitespace-nowrap"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                    <span>Bulk Upload Dealers</span>
                   </button>
 
                   <button
@@ -2030,6 +2073,16 @@ export function AdminConsoleView({
                   className="w-full pl-8 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
                 />
               </div>
+              {dataEntity === 'dealers' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('bulk-dealers')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 hover:border-slate-400 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Bulk Upload</span>
+                </button>
+              )}
               {dataEntity === 'dealers' && onOpenNewDealer && (
                 <button
                   type="button"
@@ -2487,6 +2540,23 @@ export function AdminConsoleView({
             onNotify={onNotify}
           />
         </section>
+      )}
+
+      {activeTab === 'bulk-dealers' && onBulkCreateDealers && (
+        <BulkDealerUploadView
+          adminUid={currentUserId}
+          adminName={currentUserProfile.displayName}
+          existingDealers={dealers}
+          routes={routes}
+          hqs={hqs}
+          users={users}
+          onBulkCreateDealers={onBulkCreateDealers}
+          onNotify={onNotify}
+          onViewDealersInExplorer={() => {
+            setDataEntity('dealers');
+            setActiveTab('data');
+          }}
+        />
       )}
 
       {/* Tab: Workspace Settings & Reset */}

@@ -12,6 +12,7 @@ import {
   calculateOrderLineBreakdown,
   calculateOrderSummary,
 } from './orderBilling';
+import { getLocalTodayIso } from './visitLogic';
 
 export const ARCHIVE_SHEET_TABS = {
   visits: 'Archive_Visits',
@@ -152,7 +153,7 @@ export function analyzeMonthlyArchiveCandidates(params: {
 }): MonthlyArchiveAnalysis {
   const safeDate = ISO_DATE_REGEX.test(params.activeDateIso)
     ? params.activeDateIso
-    : new Date().toISOString().slice(0, 10);
+    : getLocalTodayIso();
   const activeMonthKey = safeDate.slice(0, 7);
   const activeMonthStartIso = `${activeMonthKey}-01`;
 

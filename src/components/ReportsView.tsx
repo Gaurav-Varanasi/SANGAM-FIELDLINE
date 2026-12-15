@@ -37,7 +37,12 @@ import {
   downloadRouteWisePdf,
 } from '../utils/reportsExport';
 import { COMPANY_PROFILE } from '../data/companyProfile';
-import { MonthlySummaryView } from './MonthlySummaryView';
+import {
+  REPORT_SUBMENU_ITEMS,
+  getReportSubMenuItem,
+} from '../utils/userWiseReports';
+import { DailyUserReportView } from './DailyUserReportView';
+import { MonthlyUserSummaryView } from './MonthlyUserSummaryView';
 import { OrdersExcelExportModal } from './OrdersExcelExportModal';
 
 export interface ReportsViewProps {
@@ -53,18 +58,12 @@ export interface ReportsViewProps {
   dealers: Dealer[];
   products: Product[];
   visits: Visit[];
+  activeReportTab?: ReportTabType;
+  onSelectReportTab?: (tab: ReportTabType) => void;
   onSelectVisit?: (visit: Visit) => void;
   onSelectDealer?: (dealerId: string) => void;
   onNotify?: (message: string) => void;
 }
-
-const REPORT_TABS: Array<{ id: ReportTabType; label: string }> = [
-  { id: 'daily', label: 'Daily' },
-  { id: 'monthly', label: 'Monthly' },
-  { id: 'party', label: 'Party Wise' },
-  { id: 'route', label: 'Route Wise' },
-  { id: 'product', label: 'Product Wise' },
-];
 
 const DATE_PRESETS: Array<{
   id: Exclude<ReportDatePreset, 'custom'>;
@@ -89,11 +88,19 @@ export function ReportsView({
   dealers,
   products,
   visits,
+  activeReportTab,
+  onSelectReportTab,
   onSelectVisit,
   onSelectDealer,
   onNotify,
 }: ReportsViewProps) {
-  const [activeTab, setActiveTab] = useState<ReportTabType>('daily');
+  const [internalTab, setInternalTab] = useState<ReportTabType>('daily');
+  const activeTab: ReportTabType = activeReportTab ?? internalTab;
+  const handleSelectTab = (tab: ReportTabType) => {
+    setInternalTab(tab);
+    onSelectReportTab?.(tab);
+  };
+  const currentMenuItem = getReportSubMenuItem(activeTab);
 
   const initialBounds = resolveDatePreset('this_month', todayIso);
   const [datePreset, setDatePreset] = useState<ReportDatePreset>('this_month');
@@ -405,46 +412,51 @@ export function ReportsView({
         </button>
       </div>
 
-      {/* 5-Tab Report Navigation */}
-      <div className="border-b border-slate-200 overflow-x-auto">
-        <div
-          role="tablist"
-          aria-label="Report types"
-          className="flex items-center gap-6 min-w-max"
-        >
-          {REPORT_TABS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`report-tab-${tab.id}`}
-                onClick={() => setActiveTab(tab.id)}
-                className={`pb-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'border-slate-900 text-slate-900'
-                    : 'border-transparent text-slate-500 hover:text-slate-900 hover:border-slate-300'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+      {/* Reports Sub-Menu Selector */}
+      <div className="space-y-2 pb-4 border-b border-slate-200">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div
+            role="tablist"
+            aria-label="Report sub-menu"
+            data-testid="reports-submenu-bar"
+            className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg max-w-full"
+          >
+            {REPORT_SUBMENU_ITEMS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`report-tab-${tab.id}`}
+                  onClick={() => handleSelectTab(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <p className="text-xs text-slate-500 truncate">
+            {currentMenuItem.description}
+          </p>
         </div>
       </div>
 
-      {/* Tab 1 & 2: Daily & Monthly Reports */}
-      {(activeTab === 'daily' || activeTab === 'monthly') && (
-        <MonthlySummaryView
-          key={activeTab}
-          embedded
+      {/* Sub-Menu 1: Daily Report (User Wise — Visit Detail, Orders Detail, Product Sold) */}
+      {activeTab === 'daily' && (
+        <DailyUserReportView
           todayIso={todayIso}
           isAdmin={isAdmin}
-          currentUserId={currentUser.uid}
-          allowedUserIds={isAdmin ? undefined : allowedUserIds}
-          periodType={activeTab}
+          currentUser={currentUser}
+          accessibleUsers={accessibleUsers}
+          allowedUserIds={allowedUserIds}
           dailyVisitGoal={dailyVisitGoal}
           users={users}
           hqs={hqs}
@@ -453,6 +465,27 @@ export function ReportsView({
           products={products}
           visits={visits}
           onSelectVisit={onSelectVisit}
+          onSelectDealer={onSelectDealer}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Sub-Menu 2: Monthly Summary (User Wise + Subordinates) */}
+      {activeTab === 'monthly' && (
+        <MonthlyUserSummaryView
+          todayIso={todayIso}
+          isAdmin={isAdmin}
+          currentUser={currentUser}
+          accessibleUsers={accessibleUsers}
+          allowedUserIds={allowedUserIds}
+          users={users}
+          hqs={hqs}
+          routes={routes}
+          dealers={dealers}
+          products={products}
+          visits={visits}
+          onSelectVisit={onSelectVisit}
+          onSelectDealer={onSelectDealer}
           onNotify={onNotify}
         />
       )}

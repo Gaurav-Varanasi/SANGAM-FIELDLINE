@@ -1,20 +1,28 @@
+import { useEffect, useState } from 'react';
 import {
   BarChart3,
   Building2,
   CalendarCheck2,
+  CalendarDays,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   ClipboardPlus,
   LayoutGrid,
   LocateFixed,
   LogOut,
   Map as MapIcon,
+  Package,
   Pencil,
   Route as RouteIcon,
   Shield,
   Tags,
+  Users,
   X,
 } from 'lucide-react';
 import { NavSection, Route, UserProfile } from '../types';
+import { ReportTabType } from '../utils/reportsEngine';
+import { REPORT_SUBMENU_ITEMS } from '../utils/userWiseReports';
 import {
   formatRelativeLocationTime,
   getInitials,
@@ -32,6 +40,8 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
+  activeReportTab?: ReportTabType;
+  onSelectReportTab?: (tab: ReportTabType) => void;
   profile: UserProfile;
   isAdmin: boolean;
   counts: {
@@ -69,9 +79,19 @@ const NAV_ITEMS: Array<{
   { id: 'reports', label: 'Reports', icon: BarChart3 },
 ];
 
+const REPORT_SUBMENU_ICONS: Record<ReportTabType, typeof CalendarDays> = {
+  daily: CalendarDays,
+  monthly: Users,
+  party: Building2,
+  route: RouteIcon,
+  product: Package,
+};
+
 export function Sidebar({
   activeSection,
   onSelectSection,
+  activeReportTab = 'daily',
+  onSelectReportTab,
   profile,
   isAdmin,
   counts,
@@ -87,6 +107,16 @@ export function Sidebar({
   signingOut = false,
   onSignOut,
 }: SidebarProps) {
+  const [reportsMenuOpen, setReportsMenuOpen] = useState<boolean>(
+    activeSection === 'reports'
+  );
+
+  useEffect(() => {
+    if (activeSection === 'reports') {
+      setReportsMenuOpen(true);
+    }
+  }, [activeSection]);
+
   const hasSharedLocation = hasValidGpsCoords(
     profile.lastKnownLat,
     profile.lastKnownLng
@@ -135,6 +165,95 @@ export function Sidebar({
           const Icon = item.icon;
           const isActive = activeSection === item.id;
           const count = getCount(item.id);
+
+          if (item.id === 'reports') {
+            return (
+              <div key={item.id} className="space-y-1">
+                <button
+                  type="button"
+                  data-testid="sidebar-reports-toggle"
+                  aria-expanded={reportsMenuOpen}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => {
+                    if (activeSection !== 'reports') {
+                      onSelectSection('reports');
+                      setReportsMenuOpen(true);
+                    } else {
+                      setReportsMenuOpen((prev) => !prev);
+                    }
+                  }}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                    isActive
+                      ? 'bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/80'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-slate-900' : 'text-slate-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{item.label}</span>
+                  </span>
+                  {reportsMenuOpen ? (
+                    <ChevronDown
+                      className="w-3.5 h-3.5 text-slate-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ChevronRight
+                      className="w-3.5 h-3.5 text-slate-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+
+                {reportsMenuOpen && (
+                  <div
+                    role="group"
+                    aria-label="Reports sub-menu"
+                    data-testid="sidebar-reports-submenu"
+                    className="pl-4 space-y-0.5"
+                  >
+                    {REPORT_SUBMENU_ITEMS.map((sub) => {
+                      const SubIcon = REPORT_SUBMENU_ICONS[sub.id];
+                      const subActive =
+                        activeSection === 'reports' && activeReportTab === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          data-testid={`sidebar-report-sub-${sub.id}`}
+                          aria-current={subActive ? 'page' : undefined}
+                          onClick={() => {
+                            onSelectSection('reports');
+                            onSelectReportTab?.(sub.id);
+                            onCloseMobile();
+                          }}
+                          className={`w-full flex items-center gap-2.5 pl-3 pr-2.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                            subActive
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/90'
+                          }`}
+                        >
+                          <SubIcon
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              subActive ? 'text-white' : 'text-slate-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          }
+
           return (
             <button
               key={item.id}

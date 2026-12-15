@@ -3,6 +3,7 @@ import {
   calculateVisitDurationMinutes,
   formatCurrency,
   formatTime12h,
+  getLocalTodayIso,
 } from './visitLogic';
 
 export interface MonthlySummaryFilter {
@@ -340,7 +341,7 @@ function buildPeriodSummary({
   users,
   products,
 }: InternalPeriodSummaryParams): MonthlySummaryReport {
-  const fallbackToday = new Date().toISOString().slice(0, 10);
+  const fallbackToday = getLocalTodayIso();
   const resolvedPeriodKey =
     periodType === 'daily'
       ? isValidDateKey(periodKey)

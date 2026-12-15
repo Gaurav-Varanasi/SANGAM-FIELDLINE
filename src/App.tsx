@@ -19,7 +19,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { LogOut, Menu, PhoneCall, Plus, Route as RouteIcon } from 'lucide-react';
+import { ArrowLeft, LogOut, Menu, PhoneCall, Plus, Route as RouteIcon } from 'lucide-react';
 import {
   OperationType,
   auth,
@@ -27,6 +27,7 @@ import {
   db,
   getWorkspaceAccessToken,
   handleFirestoreError,
+  isFirestoreUnavailableError,
   provisionEmployeeAuthAccount,
   signInAdminWithGoogle,
   signInWithEmployeeId,
@@ -178,6 +179,7 @@ import { VisitsView } from './components/VisitsView';
 import { CreateVisitLogView } from './components/CreateVisitLogView';
 import { DealersView } from './components/DealersView';
 import { BulkVisitBatchItem } from './utils/bulkVisitLog';
+import { BulkDealerPreparedPayload } from './utils/bulkDealerUpload';
 import { FollowUpsView } from './components/FollowUpsView';
 import { AdminConsoleView, AdminTab } from './components/AdminConsoleView';
 import {
@@ -198,6 +200,15 @@ import { MonthlySummaryModal } from './components/MonthlySummaryView';
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 import { PriceListView } from './components/PriceListView';
 import { ReportsView } from './components/ReportsView';
+import { ReportTabType } from './utils/reportsEngine';
+import { getReportSubMenuItem } from './utils/userWiseReports';
+import {
+  AppHistoryEntry,
+  createPageHistoryState,
+  createRootGuardState,
+  isSameHistoryEntry,
+  resolvePopStateAction,
+} from './utils/mobileBackHistory';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
@@ -244,9 +255,11 @@ const SECTION_LABELS: Record<NavSection, string> = {
   admin: 'Admin Console',
 };
 
+let docIdCounter = 0;
 function makeDocId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}_${Date.now()}_${rand}`;
+  docIdCounter = (docIdCounter + 1) % 100000;
+  const rand = Math.random().toString(36).slice(2, 8).padEnd(6, '0');
+  return `${prefix}_${Date.now()}_${docIdCounter.toString(36)}_${rand}`;
 }
 
 function parseLocationSource(val: unknown): LocationCaptureSource {
@@ -334,10 +347,20 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
 
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [activeReportTab, setActiveReportTab] = useState<ReportTabType>('daily');
   const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('home');
   const [adminNavKey, setAdminNavKey] = useState(0);
   const [adminScopeUserId, setAdminScopeUserId] = useState<string>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const historyInitializedRef = useRef(false);
+  const historySeqRef = useRef(0);
+  const lastCommittedNavRef = useRef<AppHistoryEntry>({
+    section: 'overview',
+    reportTab: 'daily',
+    adminTab: 'home',
+  });
+  const lastRootBackPressAtRef = useRef<number | null>(null);
 
   const [visitFilters, setVisitFilters] = useState<VisitFilters>({
     search: '',
@@ -550,10 +573,10 @@ export default function App() {
       }
     };
 
-    const verifyAuthorizedProfile = async () => {
+    let retryTimer: number | null = null;
+    const verifyAuthorizedProfile = async (attempt = 0) => {
       const userPath = `users/${authUser.uid}`;
       const intent = loginIntentRef.current;
-      loginIntentRef.current = null;
       const isGoogleSession =
         authUser.providerData.some((p) => p.providerId === 'google.com') ||
         !isEmployeeAuthEmail(authUser.email);
@@ -580,6 +603,7 @@ export default function App() {
 
         if (isGoogleSession) {
           if (!authUser.email || !authUser.emailVerified) {
+            loginIntentRef.current = null;
             await signOut(auth);
             if (!cancelled) {
               setAuthPortal('admin');
@@ -591,6 +615,7 @@ export default function App() {
           }
 
           const snap = await getDoc(userRef);
+          loginIntentRef.current = null;
           if (snap.exists()) {
             const data = snap.data();
             const isDbAdmin =
@@ -649,6 +674,7 @@ export default function App() {
 
         // Password-based Employee ID session
         const snap = await getDoc(userRef);
+        loginIntentRef.current = null;
         if (!snap.exists()) {
           await signOut(auth);
           if (!cancelled) {
@@ -683,6 +709,13 @@ export default function App() {
           setBootstrapReady(true);
         }
       } catch (err) {
+        if (isFirestoreUnavailableError(err) && attempt < 2 && !cancelled) {
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) void verifyAuthorizedProfile(attempt + 1);
+          }, (attempt + 1) * 1500);
+          return;
+        }
+        loginIntentRef.current = null;
         const code =
           typeof err === 'object' && err !== null && 'code' in err
             ? String((err as { code?: unknown }).code ?? '')
@@ -712,6 +745,9 @@ export default function App() {
     void verifyAuthorizedProfile();
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
     };
   }, [authReady, authUser]);
 
@@ -1564,6 +1600,226 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [todayIso]);
+
+  const workspaceReady =
+    authReady && Boolean(authUser) && bootstrapReady && Boolean(profile) && !isBlocked;
+
+  const backNavContextRef = useRef<{
+    currentEntry: AppHistoryEntry;
+    isAdmin: boolean;
+    hasOpenOverlay: boolean;
+    closeTopOverlay: () => void;
+  }>({
+    currentEntry: {
+      section: activeSection,
+      reportTab: activeReportTab,
+      adminTab: adminInitialTab,
+    },
+    isAdmin,
+    hasOpenOverlay: false,
+    closeTopOverlay: () => {},
+  });
+
+  backNavContextRef.current = {
+    currentEntry: {
+      section: activeSection,
+      reportTab: activeReportTab,
+      adminTab: adminInitialTab,
+    },
+    isAdmin,
+    hasOpenOverlay: Boolean(
+      logoutConfirmOpen ||
+        confirmedOrder !== null ||
+        visitModalOpen ||
+        dealerModalOpen ||
+        productModalOpen ||
+        mappingProductId !== null ||
+        completingVisitId !== null ||
+        monthlySummaryModalOpen ||
+        selfProfileModalOpen ||
+        dailyRouteModalOpen ||
+        selectedVisitId !== null ||
+        selectedDealerId !== null ||
+        mobileNavOpen
+    ),
+    closeTopOverlay: () => {
+      if (logoutConfirmOpen) {
+        setLogoutConfirmOpen(false);
+      } else if (confirmedOrder !== null) {
+        setConfirmedOrder(null);
+      } else if (visitModalOpen) {
+        setVisitModalOpen(false);
+      } else if (dealerModalOpen) {
+        setDealerModalOpen(false);
+        setEditingDealer(null);
+      } else if (productModalOpen) {
+        setProductModalOpen(false);
+        setEditingProduct(null);
+      } else if (mappingProductId !== null) {
+        setMappingProductId(null);
+      } else if (completingVisitId !== null) {
+        setCompletingVisitId(null);
+      } else if (monthlySummaryModalOpen) {
+        setMonthlySummaryModalOpen(false);
+      } else if (selfProfileModalOpen) {
+        setSelfProfileModalOpen(false);
+      } else if (dailyRouteModalOpen) {
+        setDailyRouteModalOpen(false);
+        setDailyRouteDismissedDate(todayIso);
+      } else if (selectedVisitId !== null) {
+        setSelectedVisitId(null);
+        setSelectedVisitAutoEditOrder(false);
+      } else if (selectedDealerId !== null) {
+        setSelectedDealerId(null);
+      } else if (mobileNavOpen) {
+        setMobileNavOpen(false);
+      }
+    },
+  };
+
+  // Sync in-app navigation with browser history so mobile Back button navigates to previous pages
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!workspaceReady) {
+      historyInitializedRef.current = false;
+      historySeqRef.current = 0;
+      lastRootBackPressAtRef.current = null;
+      setCanGoBack(false);
+      return;
+    }
+
+    if (!historyInitializedRef.current) {
+      const initialEntry: AppHistoryEntry = {
+        section: backNavContextRef.current.currentEntry.section,
+        reportTab: backNavContextRef.current.currentEntry.reportTab,
+        adminTab: backNavContextRef.current.currentEntry.adminTab ?? 'home',
+      };
+      historyInitializedRef.current = true;
+      historySeqRef.current = 1;
+      lastCommittedNavRef.current = initialEntry;
+      setCanGoBack(false);
+      try {
+        window.history.replaceState(
+          createRootGuardState(initialEntry.reportTab),
+          ''
+        );
+        window.history.pushState(createPageHistoryState(initialEntry, 1), '');
+      } catch {
+        // Ignore restricted history API environments
+      }
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const ctx = backNavContextRef.current;
+      const action = resolvePopStateAction({
+        rawState: event.state,
+        currentEntry: ctx.currentEntry,
+        hasOpenOverlay: ctx.hasOpenOverlay,
+        isAdmin: ctx.isAdmin,
+        lastRootBackPressAt: lastRootBackPressAtRef.current,
+        now: Date.now(),
+      });
+
+      if (action.type === 'close-overlay-and-stay') {
+        ctx.closeTopOverlay();
+        lastRootBackPressAtRef.current = null;
+        try {
+          window.history.pushState(
+            createPageHistoryState(ctx.currentEntry, historySeqRef.current),
+            ''
+          );
+        } catch {
+          // Ignore restricted history API environments
+        }
+        return;
+      }
+
+      if (action.type === 'navigate') {
+        lastRootBackPressAtRef.current = null;
+        lastCommittedNavRef.current = action.entry;
+        historySeqRef.current = action.seq;
+        setCanGoBack(action.seq > 1);
+        setActiveSection(action.entry.section);
+        if (action.entry.section === 'reports') {
+          setActiveReportTab(action.entry.reportTab);
+        }
+        if (action.entry.section === 'admin' && action.entry.adminTab) {
+          setAdminInitialTab(action.entry.adminTab as AdminTab);
+        }
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+
+      if (action.type === 'return-to-overview') {
+        lastRootBackPressAtRef.current = null;
+        const overviewEntry: AppHistoryEntry = {
+          section: 'overview',
+          reportTab: ctx.currentEntry.reportTab,
+          adminTab: 'home',
+        };
+        lastCommittedNavRef.current = overviewEntry;
+        historySeqRef.current = 1;
+        setCanGoBack(false);
+        setActiveSection('overview');
+        try {
+          window.history.pushState(createPageHistoryState(overviewEntry, 1), '');
+        } catch {
+          // Ignore restricted history API environments
+        }
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+
+      if (action.type === 'warn-root-exit') {
+        lastRootBackPressAtRef.current = action.timestamp;
+        historySeqRef.current = 1;
+        setCanGoBack(false);
+        setToastMessage('Press Back again to exit app');
+        try {
+          window.history.pushState(
+            createPageHistoryState(ctx.currentEntry, 1),
+            ''
+          );
+        } catch {
+          // Ignore restricted history API environments
+        }
+        return;
+      }
+
+      lastRootBackPressAtRef.current = null;
+      window.history.back();
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [workspaceReady]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!workspaceReady || !historyInitializedRef.current) return;
+    const nextEntry: AppHistoryEntry = {
+      section: activeSection,
+      reportTab: activeReportTab,
+      adminTab: adminInitialTab,
+    };
+    if (isSameHistoryEntry(lastCommittedNavRef.current, nextEntry)) {
+      return;
+    }
+    lastRootBackPressAtRef.current = null;
+    lastCommittedNavRef.current = nextEntry;
+    historySeqRef.current += 1;
+    setCanGoBack(historySeqRef.current > 1);
+    try {
+      window.history.pushState(
+        createPageHistoryState(nextEntry, historySeqRef.current),
+        ''
+      );
+    } catch {
+      // Ignore restricted history API environments
+    }
+  }, [workspaceReady, activeSection, activeReportTab, adminInitialTab]);
 
   const mergedHqs = useMemo(() => {
     if (!assignedSharedHq) return hqs;
@@ -5856,6 +6112,142 @@ export default function App() {
     }
   };
 
+  const handleBulkCreateDealers = async (params: {
+    items: BulkDealerPreparedPayload[];
+    filename: string;
+    onProgress: (created: number, total: number) => void;
+  }) => {
+    if (!authUser || !profile || !isAdmin) {
+      throw new Error('Only Administrators can bulk-upload dealers.');
+    }
+    const { items, filename, onProgress } = params;
+    if (items.length === 0) {
+      return { createdCount: 0, filename };
+    }
+
+    const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const liveRoutesById = new Map(routes.map((r) => [r.id, r]));
+    const liveHqsById = new Map(hqs.map((h) => [h.id, h]));
+    // Keep batches small (5 docs) so Firestore security rule exists()/get() lookups
+    // for routes & HQs never exceed Firestore's 20-lookup per-batch ceiling.
+    const chunkSize = 5;
+    let createdCount = 0;
+
+    for (let offset = 0; offset < items.length; offset += chunkSize) {
+      const slice = items.slice(offset, offset + chunkSize);
+      const batch = writeBatch(db);
+      for (let idx = 0; idx < slice.length; idx += 1) {
+        const item = slice[idx];
+        const id = makeDocId('dlr');
+        const matchedRoute =
+          item.routeId && validIdRe.test(item.routeId)
+            ? liveRoutesById.get(item.routeId)
+            : undefined;
+        const safeRouteId = matchedRoute ? matchedRoute.id : '';
+        const candidateHqId = matchedRoute
+          ? matchedRoute.hqId
+          : item.hqId && validIdRe.test(item.hqId)
+            ? item.hqId
+            : '';
+        const matchedHq = candidateHqId
+          ? liveHqsById.get(candidateHqId)
+          : undefined;
+        const safeHqId =
+          matchedRoute && matchedRoute.hqId && validIdRe.test(matchedRoute.hqId)
+            ? matchedRoute.hqId
+            : matchedHq
+              ? matchedHq.id
+              : '';
+        const safeOwnerId =
+          item.ownerId && validIdRe.test(item.ownerId)
+            ? item.ownerId
+            : authUser.uid;
+        const safeTier: Dealer['tier'] =
+          item.tier === 'Platinum' ||
+          item.tier === 'Gold' ||
+          item.tier === 'Standard'
+            ? item.tier
+            : 'Standard';
+        const safeCredit: Dealer['creditStatus'] =
+          item.creditStatus === 'Review' ? 'Review' : 'Good';
+        const safeCadence =
+          Number.isFinite(item.visitCadenceDays) &&
+          item.visitCadenceDays >= 1 &&
+          item.visitCadenceDays <= 180
+            ? Math.round(item.visitCadenceDays)
+            : 14;
+        const hasGps =
+          typeof item.latitude === 'number' &&
+          typeof item.longitude === 'number' &&
+          Number.isFinite(item.latitude) &&
+          Number.isFinite(item.longitude);
+        const sanitizedCode = sanitizeText(item.code, FIELD_LIMITS.code);
+        const safeCode =
+          sanitizedCode.length >= 2
+            ? sanitizedCode
+            : `DLR-${Date.now().toString().slice(-5)}${idx}`;
+
+        batch.set(doc(db, 'dealers', id), {
+          code: safeCode,
+          name: sanitizeText(item.name, FIELD_LIMITS.dealerName),
+          contactName: sanitizeText(item.contactName, FIELD_LIMITS.contactName),
+          phone: sanitizeText(item.phone, FIELD_LIMITS.phone),
+          email: sanitizeText(item.email, FIELD_LIMITS.email),
+          city: sanitizeText(item.city, FIELD_LIMITS.city),
+          address: sanitizeText(item.address, FIELD_LIMITS.address),
+          latitude: hasGps ? item.latitude : null,
+          longitude: hasGps ? item.longitude : null,
+          routeId: safeRouteId,
+          routeName: sanitizeText(
+            matchedRoute?.name || 'Unassigned Route',
+            FIELD_LIMITS.name
+          ),
+          hqId: safeHqId,
+          hqName: sanitizeText(
+            matchedRoute?.hqName || matchedHq?.name || 'Unassigned HQ',
+            FIELD_LIMITS.name
+          ),
+          tier: safeTier,
+          creditStatus: safeCredit,
+          visitCadenceDays: safeCadence,
+          productIds: [],
+          notes: sanitizeText(item.notes, FIELD_LIMITS.notes),
+          ownerId: safeOwnerId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      try {
+        await batch.commit();
+        createdCount += slice.length;
+        onProgress(createdCount, items.length);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, 'dealers', {
+          bulkBatchSize: slice.length,
+          offset,
+          filename,
+        });
+      }
+    }
+
+    await recordAdminAuditLog({
+      entityType: 'dealer',
+      entityId: 'bulk_upload',
+      entityName: `Bulk Upload (${createdCount} dealers)`,
+      action: 'create',
+      summary: `Bulk created ${createdCount} dealer${createdCount === 1 ? '' : 's'} from ${filename}`,
+      changes: items
+        .slice(0, 10)
+        .map((d) => `${d.code} · ${d.name} (${d.city}) -> ${d.routeName}`),
+    });
+
+    setToastMessage(
+      `Successfully created ${createdCount} dealer${createdCount === 1 ? '' : 's'} from ${filename}.`
+    );
+    return { createdCount, filename };
+  };
+
   const handleUpdateDealer = async (dealer: Dealer, input: DealerFormInput) => {
     if (!authUser || !profile) return;
     const trimmedRouteId = input.routeId.trim();
@@ -6598,6 +6990,11 @@ export default function App() {
           }
           setActiveSection(section);
         }}
+        activeReportTab={activeReportTab}
+        onSelectReportTab={(tab) => {
+          setActiveReportTab(tab);
+          setActiveSection('reports');
+        }}
         profile={profile}
         isAdmin={isAdmin}
         counts={{
@@ -6636,6 +7033,23 @@ export default function App() {
             >
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
+            {(canGoBack || activeSection !== 'overview') && (
+              <button
+                type="button"
+                data-testid="mobile-header-back-btn"
+                onClick={() => {
+                  if (canGoBack) {
+                    window.history.back();
+                  } else {
+                    setActiveSection('overview');
+                  }
+                }}
+                aria-label="Go to previous page"
+                className="md:hidden p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md shrink-0 transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
             <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-400 truncate">
                 {COMPANY_PROFILE.shortName}
@@ -6643,9 +7057,25 @@ export default function App() {
               <span className="text-slate-300 shrink-0" aria-hidden="true">
                 /
               </span>
-              <span className="font-medium text-slate-900 truncate">
+              <span
+                className={`truncate ${
+                  activeSection === 'reports'
+                    ? 'text-slate-500'
+                    : 'font-medium text-slate-900'
+                }`}
+              >
                 {SECTION_LABELS[activeSection]}
               </span>
+              {activeSection === 'reports' && (
+                <>
+                  <span className="text-slate-300 shrink-0" aria-hidden="true">
+                    /
+                  </span>
+                  <span className="font-medium text-slate-900 truncate">
+                    {getReportSubMenuItem(activeReportTab).label}
+                  </span>
+                </>
+              )}
             </nav>
           </div>
 
@@ -7074,6 +7504,8 @@ export default function App() {
                   ? visits
                   : visits.filter((v) => accessibleUidSet.has(v.ownerId))
               }
+              activeReportTab={activeReportTab}
+              onSelectReportTab={setActiveReportTab}
               onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
               onSelectDealer={(dealerId) => setSelectedDealerId(dealerId)}
               onNotify={(msg) => setToastMessage(msg)}
@@ -7089,6 +7521,8 @@ export default function App() {
               todayIso={todayIso}
               dailyVisitGoal={dailyVisitGoal}
               initialTab={adminInitialTab}
+              activeTab={adminInitialTab}
+              onTabChange={setAdminInitialTab}
               navKey={adminNavKey}
               users={allUsers}
               userInvites={userInvites}
@@ -7155,6 +7589,7 @@ export default function App() {
               onReassignRoute={handleAdminReassignRoute}
               onReassignDealerRoute={handleAdminReassignDealerRoute}
               onOpenNewDealer={() => openNewDealerModal()}
+              onBulkCreateDealers={handleBulkCreateDealers}
               onEditDealer={(dealer) => openEditDealerModal(dealer)}
               onDeleteDealer={handleDeleteDealer}
               onDeleteVisit={handleDeleteVisit}

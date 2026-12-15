@@ -11,6 +11,7 @@ import {
 } from '../types';
 import {
   calculateTradePriceWithTax,
+  getLocalTodayIso,
   roundMoney,
 } from './visitLogic';
 import {
@@ -182,7 +183,7 @@ export function resolveDatePreset(
 ): { dateFrom: string; dateTo: string } {
   const safeToday = isValidDateKey(todayIso)
     ? todayIso
-    : new Date().toISOString().slice(0, 10);
+    : getLocalTodayIso();
   if (preset === 'today') {
     return { dateFrom: safeToday, dateTo: safeToday };
   }

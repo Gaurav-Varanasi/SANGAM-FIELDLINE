@@ -258,6 +258,21 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function isFirestoreUnavailableError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '').toLowerCase()
+      : '';
+  const msg =
+    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('[code=unavailable]')
+  );
+}
+
 async function testConnection() {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
@@ -268,4 +283,14 @@ async function testConnection() {
   }
 }
 
-void testConnection();
+if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+  void testConnection();
+} else if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'online',
+    () => {
+      void testConnection();
+    },
+    { once: true }
+  );
+}
