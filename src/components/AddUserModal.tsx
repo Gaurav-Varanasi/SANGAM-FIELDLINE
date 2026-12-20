@@ -26,7 +26,7 @@ import {
   validateCreateUserInput,
 } from '../utils/employeeAuth';
 import {
-  ASSIGNABLE_FIELD_ROLES,
+  CANONICAL_ROLES,
   ROLE_META,
   formatRoleBadge,
   getEligibleManagers,
@@ -507,7 +507,7 @@ export function AddUserModal({
                   onChange={(e) => updateField('role', e.target.value as CanonicalRole)}
                   className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
                 >
-                  {ASSIGNABLE_FIELD_ROLES.map((r) => (
+                  {CANONICAL_ROLES.map((r) => (
                     <option key={r} value={r}>
                       {r} — {ROLE_META[r].title}
                     </option>

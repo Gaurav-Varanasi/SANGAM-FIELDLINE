@@ -512,6 +512,10 @@ export function validateVisitInput(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date.trim())) {
     errors.date = 'Choose a valid visit date.';
   }
+  const trimmedDispatchDate = (input.dispatchDate ?? '').trim();
+  if (trimmedDispatchDate !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDispatchDate)) {
+    errors.dispatchDate = 'Choose a valid dispatch date.';
+  }
   const trimmedTime = (input.scheduledTime ?? '').trim();
   if (trimmedTime !== '' && !/^\d{2}:\d{2}$/.test(trimmedTime)) {
     errors.scheduledTime = 'Enter a valid time (HH:MM).';
@@ -1279,6 +1283,73 @@ export function getWeekdayNameFromIso(isoDate: string): string {
   const [year, month, day] = parts;
   const utcDay = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
   return WEEKDAY_NAMES[utcDay] ?? '';
+}
+
+function parseWeekdayIndex(visitDay: string): number | null {
+  const normalized = visitDay.trim().toLowerCase();
+  if (!normalized || normalized === 'flexible' || normalized === 'daily') {
+    return null;
+  }
+  const exactIdx = WEEKDAY_NAMES.findIndex((d) => d.toLowerCase() === normalized);
+  if (exactIdx !== -1) return exactIdx;
+  const prefixIdx = WEEKDAY_NAMES.findIndex(
+    (d) => normalized.startsWith(d.slice(0, 3).toLowerCase())
+  );
+  return prefixIdx !== -1 ? prefixIdx : null;
+}
+
+/**
+ * Returns the next visiting date (YYYY-MM-DD) strictly after `fromDateIso`
+ * matching the route's scheduled `visitDay` (1–7 days ahead).
+ * For Flexible/Daily/unassigned routes, defaults to the next calendar day.
+ */
+export function getNextRouteVisitDate(
+  visitDay: string,
+  fromDateIso: string
+): string {
+  const safeBase = /^\d{4}-\d{2}-\d{2}$/.test(fromDateIso.trim())
+    ? fromDateIso.trim()
+    : getLocalTodayIso();
+  const [year, month, day] = safeBase.split('-').map(Number);
+  const baseUtc = new Date(Date.UTC(year, month - 1, day));
+  const baseDay = baseUtc.getUTCDay();
+  const targetDay = parseWeekdayIndex(visitDay);
+  const delta =
+    targetDay === null ? 1 : (targetDay - baseDay + 7) % 7 || 7;
+  baseUtc.setUTCDate(baseUtc.getUTCDate() + delta);
+  const y = baseUtc.getUTCFullYear();
+  const m = String(baseUtc.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(baseUtc.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export interface DefaultDispatchDateInfo {
+  date: string;
+  visitDay: string;
+  routeName: string;
+  isRouteScheduled: boolean;
+}
+
+/**
+ * Computes the default dispatch date for a dealer's order based on the
+ * next scheduled visiting day of the dealer's assigned route.
+ */
+export function getDefaultDispatchDateForDealer(
+  dealer: Pick<Dealer, 'routeId' | 'routeName'> | undefined | null,
+  routes: Route[],
+  orderDateIso: string
+): DefaultDispatchDateInfo {
+  const route = dealer?.routeId
+    ? routes.find((r) => r.id === dealer.routeId)
+    : undefined;
+  const visitDay = route?.visitDay?.trim() ?? '';
+  const targetIdx = parseWeekdayIndex(visitDay);
+  return {
+    date: getNextRouteVisitDate(visitDay, orderDateIso),
+    visitDay,
+    routeName: route?.name || dealer?.routeName || '',
+    isRouteScheduled: targetIdx !== null,
+  };
 }
 
 export function getActiveDailyRoute(

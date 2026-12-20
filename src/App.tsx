@@ -88,6 +88,7 @@ import {
   generateNextDealerCode,
   getActiveDailyRoute,
   getCurrentTimeHHMM,
+  getDefaultDispatchDateForDealer,
   getLocalTodayIso,
   hasLegacySampleData,
   hasValidGpsCoords,
@@ -198,8 +199,10 @@ import { DealerDetailDrawer } from './components/DealerDetailDrawer';
 import { FieldMapView } from './components/FieldMapView';
 import { MonthlySummaryModal } from './components/MonthlySummaryView';
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
+import { OrdersView } from './components/OrdersView';
 import { PriceListView } from './components/PriceListView';
 import { ReportsView } from './components/ReportsView';
+import { isVisitAnOrder } from './utils/ordersTab';
 import { ReportTabType } from './utils/reportsEngine';
 import { getReportSubMenuItem } from './utils/userWiseReports';
 import {
@@ -247,6 +250,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   overview: 'Dashboard',
   visits: 'Visits',
   'create-visit-log': 'Create Visit Log',
+  orders: 'Orders',
   dealers: 'Dealers',
   map: 'Field Map',
   followups: 'Follow-ups',
@@ -1111,6 +1115,10 @@ export default function App() {
         typeof data.discountAmount === 'number' && Number.isFinite(data.discountAmount)
           ? data.discountAmount
           : 0,
+      dispatchDate:
+        typeof data.dispatchDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.dispatchDate)
+          ? data.dispatchDate
+          : '',
       notes: String(data.notes ?? ''),
       outcome: String(data.outcome ?? ''),
       ownerId: String(data.ownerId ?? ''),
@@ -1923,6 +1931,11 @@ export default function App() {
     [scopedVisits, todayIso]
   );
 
+  const todayOrdersCount = useMemo(
+    () => todayVisits.filter((v) => isVisitAnOrder(v)).length,
+    [todayVisits]
+  );
+
   const hasLegacySample = useMemo(
     () => hasLegacySampleData(hqs, routes, dealers),
     [hqs, routes, dealers]
@@ -2617,11 +2630,8 @@ export default function App() {
     const nextContactEmail = normalizeContactEmail(
       input.contactEmail !== undefined ? input.contactEmail : prevContactEmail
     );
-    const targetIsAdmin = !isFieldRole(targetUser);
     const nextRole: UserRole =
-      isLocked || targetIsAdmin || !isFieldRole({ role: input.role })
-        ? targetUser.role
-        : input.role;
+      isLocked || !isValidUserRole(input.role) ? targetUser.role : input.role;
     const nextIsField = isFieldRole({ role: nextRole });
     const currentStatus: UserStatus = isUserBlocked(targetUser) ? 'blocked' : 'active';
     const nextStatus: UserStatus = isLocked ? currentStatus : input.status;
@@ -2780,9 +2790,9 @@ export default function App() {
   ) => {
     if (!isAdmin) return;
     const nextName = sanitizeText(input.displayName, FIELD_LIMITS.name);
-    const inviteIsAdmin = !isFieldRole(invite);
-    const nextRole: UserRole =
-      inviteIsAdmin || !isFieldRole({ role: input.role }) ? invite.role : input.role;
+    const nextRole: UserRole = !isValidUserRole(input.role)
+      ? invite.role
+      : input.role;
     const nextIsField = isFieldRole({ role: nextRole });
     const currentStatus: UserStatus = isUserBlocked(invite) ? 'blocked' : 'active';
     const nextStatus: UserStatus = input.status;
@@ -3059,8 +3069,7 @@ export default function App() {
       !isAdmin ||
       targetUser.uid === authUser?.uid ||
       Boolean(primaryAdminUid && targetUser.uid === primaryAdminUid) ||
-      !isFieldRole(targetUser) ||
-      !isFieldRole({ role }) ||
+      !isValidUserRole(role) ||
       normalizeUserRole(targetUser.role) === normalizeUserRole(role)
     ) {
       return;
@@ -3925,17 +3934,15 @@ export default function App() {
     if (!isAdmin || !authUser) {
       throw new Error('Only an Administrator can create employee accounts.');
     }
-    if (!isFieldRole({ role: input.role })) {
-      throw new Error(
-        'Adding new Administrator accounts is disabled. Choose MR, ASM, or ZSM.'
-      );
+    if (!isValidUserRole(input.role)) {
+      throw new Error('Choose a valid role (MR, ASM, ZSM, or ADMIN).');
     }
     // Always auto-assign the next unique sequential Employee ID for every future user
     const normalizedEmpId = generateNextEmployeeId(allUsers);
     const normalizedMobile = normalizeMobileInput(input.mobile);
     const normalizedContactEmail = normalizeContactEmail(input.contactEmail);
     const safeName = sanitizeText(input.displayName, FIELD_LIMITS.name);
-    const nextIsField = true;
+    const nextIsField = isFieldRole({ role: input.role });
     const targetHq =
       nextIsField && input.hqId
         ? hqs.find((h) => h.id === input.hqId)
@@ -4637,8 +4644,7 @@ export default function App() {
   const handleAdminUpdateInviteRole = async (invite: UserInvite, role: UserRole) => {
     if (
       !isAdmin ||
-      !isFieldRole(invite) ||
-      !isFieldRole({ role }) ||
+      !isValidUserRole(role) ||
       normalizeUserRole(invite.role) === normalizeUserRole(role)
     ) {
       return;
@@ -5257,6 +5263,13 @@ export default function App() {
       isTelephonic && input.status === 'Completed'
         ? 'Telephonic order received'
         : '';
+    const hasOrderPayload = cleanOrderItems.length > 0 || finalOrderValue > 0;
+    const rawDispatchDate = (input.dispatchDate ?? '').trim();
+    const safeDispatchDate = hasOrderPayload
+      ? /^\d{4}-\d{2}-\d{2}$/.test(rawDispatchDate)
+        ? rawDispatchDate
+        : getDefaultDispatchDateForDealer(dealer, routes, safeDate).date
+      : '';
     const visitPayload = {
       dealerId: dealer.id,
       routeId: safeRouteId,
@@ -5272,6 +5285,7 @@ export default function App() {
       discountType: orderSummary.discountType,
       discountPercent: orderSummary.discountPercent,
       discountAmount: orderSummary.discountAmount,
+      dispatchDate: safeDispatchDate,
       notes: safeNotes,
       outcome: safeOutcome,
       ownerId: ownerUid,
@@ -5336,6 +5350,7 @@ export default function App() {
           discountType: orderSummary.discountType,
           discountPercent: orderSummary.discountPercent,
           discountAmount: orderSummary.discountAmount,
+          dispatchDate: safeDispatchDate,
           notes: safeNotes,
         });
       }
@@ -5709,6 +5724,7 @@ export default function App() {
     notes: string;
     followUpTitle?: string;
     followUpDueDate?: string;
+    dispatchDate?: string;
   }) => {
     if (!authUser) return;
     const targetVisit = visits.find((v) => v.id === payload.visitId);
@@ -5732,6 +5748,13 @@ export default function App() {
       cleanOrderItems.length > 0
         ? orderSummary.grandTotal
         : payload.orderValue;
+    const hasOrderPayload = cleanOrderItems.length > 0 || finalOrderValue > 0;
+    const rawDispatchDate = (payload.dispatchDate ?? targetVisit.dispatchDate ?? '').trim();
+    const safeDispatchDate = hasOrderPayload
+      ? /^\d{4}-\d{2}-\d{2}$/.test(rawDispatchDate)
+        ? rawDispatchDate
+        : getDefaultDispatchDateForDealer(dealer, routes, targetVisit.date).date
+      : '';
 
     const currentDealerProductIds = dealer
       ? sanitizeProductIds(dealer.productIds ?? [], validProductIdSet)
@@ -5759,6 +5782,7 @@ export default function App() {
         discountType: orderSummary.discountType,
         discountPercent: orderSummary.discountPercent,
         discountAmount: orderSummary.discountAmount,
+        dispatchDate: safeDispatchDate,
         outcome: sanitizeText(payload.outcome || targetVisit.outcome, FIELD_LIMITS.outcome),
         notes: sanitizeText(payload.notes, FIELD_LIMITS.visitNotes),
         updatedAt: serverTimestamp(),
@@ -5819,6 +5843,7 @@ export default function App() {
           discountType: orderSummary.discountType,
           discountPercent: orderSummary.discountPercent,
           discountAmount: orderSummary.discountAmount,
+          dispatchDate: safeDispatchDate,
           notes: sanitizeText(payload.notes, FIELD_LIMITS.visitNotes),
         });
       }
@@ -5883,7 +5908,8 @@ export default function App() {
       discountType: 'percent' | 'amount';
       discountPercent: number;
       discountAmount: number;
-    }
+    },
+    dispatchDate?: string
   ) => {
     if (!authUser) return;
     const usersPool = isAdmin ? allUsers : accessibleUsers;
@@ -5899,6 +5925,13 @@ export default function App() {
       cleanOrderItems.length > 0
         ? orderSummary.grandTotal
         : Math.max(0, orderValue);
+    const hasOrderPayload = cleanOrderItems.length > 0 || finalOrderValue > 0;
+    const rawDispatchDate = (dispatchDate ?? visit.dispatchDate ?? '').trim();
+    const safeDispatchDate = hasOrderPayload
+      ? /^\d{4}-\d{2}-\d{2}$/.test(rawDispatchDate)
+        ? rawDispatchDate
+        : getDefaultDispatchDateForDealer(dealer, routes, visit.date).date
+      : '';
 
     const currentDealerProductIds = dealer
       ? sanitizeProductIds(dealer.productIds ?? [], validProductIdSet)
@@ -5923,6 +5956,7 @@ export default function App() {
         discountType: orderSummary.discountType,
         discountPercent: orderSummary.discountPercent,
         discountAmount: orderSummary.discountAmount,
+        dispatchDate: safeDispatchDate,
         updatedAt: serverTimestamp(),
       });
 
@@ -5964,6 +5998,7 @@ export default function App() {
           discountType: orderSummary.discountType,
           discountPercent: orderSummary.discountPercent,
           discountAmount: orderSummary.discountAmount,
+          dispatchDate: safeDispatchDate,
           notes: visit.notes,
         });
       }
@@ -5975,7 +6010,20 @@ export default function App() {
             : 'Saved visit product order.'
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      handleFirestoreError(err, OperationType.UPDATE, path, {
+        actorRole: profile?.role ?? '',
+        isAdmin,
+        visitOwnerId: visit.ownerId,
+        visitStatus: visit.status,
+        visitPurpose: visit.purpose,
+        dealerId: visit.dealerId,
+        dealerRouteId: dealer?.routeId ?? '',
+        dealerOwnerId: dealer?.ownerId ?? '',
+        mappedNewCount,
+        orderItemsCount: cleanOrderItems.length,
+        orderValue: finalOrderValue,
+        dispatchDate: safeDispatchDate,
+      });
     }
   };
 
@@ -6999,6 +7047,7 @@ export default function App() {
         isAdmin={isAdmin}
         counts={{
           todayVisits: todayVisits.length,
+          todayOrders: todayOrdersCount,
           openFollowUps: openFollowUps.length,
           dealers: scopedDealers.length,
           products: products.length,
@@ -7169,6 +7218,7 @@ export default function App() {
           className={`flex-1 px-6 lg:px-10 py-6 lg:py-8 w-full mx-auto ${
             activeSection === 'overview' ||
             activeSection === 'create-visit-log' ||
+            activeSection === 'orders' ||
             activeSection === 'admin' ||
             activeSection === 'reports' ||
             activeSection === 'pricelist'
@@ -7180,6 +7230,7 @@ export default function App() {
             hasSubordinates &&
             activeSection !== 'overview' &&
             activeSection !== 'create-visit-log' &&
+            activeSection !== 'orders' &&
             activeSection !== 'admin' &&
             activeSection !== 'reports' &&
             activeSection !== 'pricelist' && (
@@ -7224,6 +7275,7 @@ export default function App() {
           {isAdmin &&
             activeSection !== 'overview' &&
             activeSection !== 'create-visit-log' &&
+            activeSection !== 'orders' &&
             activeSection !== 'admin' &&
             activeSection !== 'reports' &&
             activeSection !== 'pricelist' &&
@@ -7458,6 +7510,50 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'orders' && (
+            <OrdersView
+              todayIso={todayIso}
+              isAdmin={isAdmin}
+              currentUser={profile}
+              accessibleUsers={accessibleUsers}
+              allowedUserIds={
+                isAdmin
+                  ? allUsers.map((u) => u.uid)
+                  : accessibleUsers.map((u) => u.uid)
+              }
+              users={isAdmin ? allUsers : accessibleUsers}
+              hqs={mergedHqs}
+              routes={
+                isAdmin
+                  ? routes
+                  : routes.filter(
+                      (r) =>
+                        accessibleUidSet.has(r.ownerId) ||
+                        accessibleUidSet.has(r.assignedUserId)
+                    )
+              }
+              dealers={
+                isAdmin
+                  ? dealers
+                  : dealers.filter(
+                      (d) =>
+                        accessibleUidSet.has(d.ownerId) ||
+                        (Boolean(d.routeId) && accessibleRouteIdSet.has(d.routeId))
+                    )
+              }
+              products={products}
+              visits={
+                isAdmin
+                  ? visits
+                  : visits.filter((v) => accessibleUidSet.has(v.ownerId))
+              }
+              onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
+              onSelectDealer={(dealerId) => setSelectedDealerId(dealerId)}
+              onOpenNewVisit={() => openNewVisitModal()}
+              onNotify={(msg) => setToastMessage(msg)}
+            />
+          )}
+
           {activeSection === 'pricelist' && (
             <PriceListView
               products={products}
@@ -7652,6 +7748,7 @@ export default function App() {
       <CompleteVisitModal
         visit={completingVisit}
         dealer={completingVisit ? dealersById.get(completingVisit.dealerId) : undefined}
+        routes={routes}
         products={products}
         todayIso={todayIso}
         onClose={() => setCompletingVisitId(null)}
@@ -7709,6 +7806,17 @@ export default function App() {
       <VisitDetailDrawer
         visit={selectedVisit}
         dealer={selectedVisit ? dealersById.get(selectedVisit.dealerId) : undefined}
+        route={
+          selectedVisit
+            ? routes.find(
+                (r) =>
+                  r.id ===
+                  (selectedVisit.routeId ||
+                    dealersById.get(selectedVisit.dealerId)?.routeId ||
+                    '')
+              )
+            : undefined
+        }
         products={products}
         todayIso={todayIso}
         isAdmin={isAdmin}
@@ -7756,14 +7864,16 @@ export default function App() {
           orderItems,
           orderValue,
           newlyMappedProductIds,
-          discount
+          discount,
+          dispatchDate
         ) =>
           handleUpdateVisitOrder(
             visit,
             orderItems,
             orderValue,
             newlyMappedProductIds,
-            discount
+            discount,
+            dispatchDate
           )
         }
         onDeleteVisit={(id) => void handleDeleteVisit(id)}

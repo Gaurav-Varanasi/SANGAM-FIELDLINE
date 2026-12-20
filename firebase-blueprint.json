@@ -479,6 +479,12 @@
           "type": "number",
           "description": "Optional order-level discount amount in INR deducted from Gross Total."
         },
+        "dispatchDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+          "description": "Optional target date of dispatch (YYYY-MM-DD) for an order; defaults to the next visiting day of the dealer's route."
+        },
         "notes": {
           "type": "string",
           "maxLength": 2000

@@ -124,8 +124,10 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     'User profile validation must enforce bounded paired lastKnownLat/lastKnownLng coordinates'
   );
   assert.ok(
-    usersBlock.includes('isFieldRole(incoming().role)'),
-    'Users collection must restrict new user creation and HQ assignment to field roles (MR, ASM, ZSM, rep)'
+    usersBlock.includes('isAdmin() &&\n            isValidRole(incoming().role)') &&
+      usersBlock.includes('!isProtectedPrimaryAdmin(userId)') &&
+      usersBlock.includes('request.auth.uid != userId'),
+    'Users collection must allow verified Admins to create/manage all valid roles (including ADMIN) while protecting self and primaryAdminUid'
   );
 
   const invitesBlock = rules.slice(
@@ -133,8 +135,8 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     rules.indexOf('match /hqs/{hqId}')
   );
   assert.ok(
-    invitesBlock.includes('isFieldRole(incoming().role)'),
-    'User invites must restrict role to field roles (MR, ASM, ZSM, rep)'
+    invitesBlock.includes('isValidRole(incoming().role)'),
+    'User invites must allow verified Admins to assign valid roles (MR, ASM, ZSM, ADMIN)'
   );
 
   // 14. Admin-only HQ & Route management and Field-Role-only Route assignment
@@ -399,15 +401,16 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
     '/employeeLogins/{employeeId} must forbid listing and restrict writes to verified Admins only'
   );
 
-  // 35. Database-verified Google Admin sign-in (with email_verified == true) and strict prohibition on adding/promoting new Admins
+  // 35. Database-verified Google Admin sign-in (with email_verified == true) and Admin-only role management with primaryAdminUid/self lock
   assert.ok(
     rules.includes('function isVerifiedGoogleAuth()') &&
       rules.includes("request.auth.token.firebase.sign_in_provider == 'google.com'") &&
       rules.includes('request.auth.token.email_verified == true') &&
       rules.includes('function isDatabaseVerifiedGoogleAdmin()') &&
-      usersBlock.includes('isAdmin() &&\n            isFieldRole(incoming().role)') &&
-      usersBlock.includes("(!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role)))"),
-    'Google login must require email_verified + database Admin verification, and creating/promoting new Admins must be forbidden'
+      rules.includes('function isProtectedPrimaryAdmin(userId)') &&
+      usersBlock.includes('isAdmin() &&\n            isValidRole(incoming().role)') &&
+      usersBlock.includes('request.auth.uid != userId && !isProtectedPrimaryAdmin(userId)'),
+    'Google login must require email_verified + database Admin verification, and only verified Admins may assign/edit ADMIN role while protecting self and primaryAdminUid'
   );
   // 36. Low-read ZSM/ASM dealer create & edit hardening (lazy route-first helpers with zero eager let DB reads keep ZSM/ASM writes strictly under Firestore 10-call limits)
   assert.ok(

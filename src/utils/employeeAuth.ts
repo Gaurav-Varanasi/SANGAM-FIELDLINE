@@ -6,7 +6,7 @@ import {
   UserRole,
 } from '../types';
 import { buildWhatsAppHref, normalizePhoneForDialing } from './contactLinks';
-import { formatRoleBadge, isFieldRole, isValidUserRole } from './roleHierarchy';
+import { formatRoleBadge, isValidUserRole } from './roleHierarchy';
 
 export const EMPLOYEE_AUTH_DOMAIN = 'emp.sangamfieldline.app';
 export const DEFAULT_ACTIVATION_PASSWORD = 'Sangam@123';
@@ -485,8 +485,8 @@ export function validateCreateUserInput(
     errors.password = `Password must be ${AUTH_FIELD_LIMITS.passwordMax} characters or fewer.`;
   }
 
-  if (!isValidUserRole(input.role) || !isFieldRole({ role: input.role })) {
-    errors.role = 'Choose a valid field role (MR, ASM, or ZSM). New Admins cannot be added.';
+  if (!isValidUserRole(input.role)) {
+    errors.role = 'Choose a valid role (MR, ASM, ZSM, or ADMIN).';
   }
 
   return errors;

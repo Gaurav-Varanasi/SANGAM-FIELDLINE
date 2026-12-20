@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import { GitBranch, ShieldCheck, UserPlus, Users } from 'lucide-react';
 import { CanonicalRole, UserInvite, UserProfile, UserRole } from '../types';
 import {
-  ASSIGNABLE_FIELD_ROLES,
   CANONICAL_ROLES,
   HierarchyTreeNode,
   ROLE_META,
@@ -286,11 +285,8 @@ export function AdminRoleManagementView({
                   primaryAdminUid && user.uid === primaryAdminUid
                 );
                 const isSelf = user.uid === currentUserId;
-                const isExistingAdmin = canonical === 'ADMIN';
-                const lockRole = isPrimaryOwner || isSelf || isExistingAdmin;
-                const roleOptions = isExistingAdmin
-                  ? (['ADMIN'] as const)
-                  : ASSIGNABLE_FIELD_ROLES;
+                const lockRole = isPrimaryOwner || isSelf;
+                const roleOptions = CANONICAL_ROLES;
                 const eligibleManagers = getEligibleManagers(users, canonical, user.uid);
                 const directSubs = getDirectSubordinates(user.uid, users);
                 const allSubIds = getSubordinateIds(user.uid, users);
@@ -377,10 +373,7 @@ export function AdminRoleManagementView({
 
               {filteredInvites.map((invite) => {
                 const canonical = normalizeUserRole(invite.role);
-                const isExistingAdmin = canonical === 'ADMIN';
-                const inviteRoleOptions = isExistingAdmin
-                  ? (['ADMIN'] as const)
-                  : ASSIGNABLE_FIELD_ROLES;
+                const inviteRoleOptions = CANONICAL_ROLES;
                 const eligibleManagers = getEligibleManagers(users, canonical);
                 return (
                   <tr
@@ -401,7 +394,6 @@ export function AdminRoleManagementView({
                       <select
                         aria-label={`Assign role for invited user ${invite.displayName}`}
                         value={canonical}
-                        disabled={isExistingAdmin}
                         onChange={(e) =>
                           void onUpdateInviteRole(invite, e.target.value as CanonicalRole)
                         }

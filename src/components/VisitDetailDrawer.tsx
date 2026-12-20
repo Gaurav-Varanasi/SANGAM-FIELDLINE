@@ -4,6 +4,7 @@ import {
   Dealer,
   OrderDiscountInput,
   Product,
+  Route,
   Visit,
   VisitOrderItem,
 } from '../types';
@@ -13,6 +14,7 @@ import {
   formatCurrencyExact,
   formatShortDate,
   formatTime12h,
+  getDefaultDispatchDateForDealer,
 } from '../utils/visitLogic';
 import {
   DEFAULT_ORDER_DISCOUNT,
@@ -28,6 +30,7 @@ import { DealerContactActions } from './DealerContactActions';
 interface VisitDetailDrawerProps {
   visit: Visit | null;
   dealer?: Dealer;
+  route?: Route;
   products: Product[];
   todayIso: string;
   isAdmin: boolean;
@@ -47,7 +50,8 @@ interface VisitDetailDrawerProps {
     orderItems: VisitOrderItem[],
     orderValue: number,
     newlyMappedProductIds: string[],
-    discount?: OrderDiscountInput
+    discount?: OrderDiscountInput,
+    dispatchDate?: string
   ) => Promise<void> | void;
   onDeleteVisit: (visitId: string) => void;
   onOpenOnMap?: (visit: Visit) => void;
@@ -56,6 +60,7 @@ interface VisitDetailDrawerProps {
 export function VisitDetailDrawer({
   visit,
   dealer,
+  route,
   products,
   todayIso,
   isAdmin,
@@ -81,6 +86,7 @@ export function VisitDetailDrawer({
   const [discountDraft, setDiscountDraft] = useState<OrderDiscountInput>(
     DEFAULT_ORDER_DISCOUNT
   );
+  const [dispatchDateDraft, setDispatchDateDraft] = useState('');
   const [newMappingDraft, setNewMappingDraft] = useState<string[]>([]);
   const [savingOrder, setSavingOrder] = useState(false);
 
@@ -89,6 +95,17 @@ export function VisitDetailDrawer({
     discountPercent: v.discountPercent ?? 0,
     discountAmount: v.discountAmount ?? 0,
   });
+
+  const resolveInitialDispatch = (v: Visit): string => {
+    if (v.dispatchDate && /^\d{4}-\d{2}-\d{2}$/.test(v.dispatchDate)) {
+      return v.dispatchDate;
+    }
+    return getDefaultDispatchDateForDealer(
+      dealer,
+      route ? [route] : [],
+      v.date || todayIso
+    ).date;
+  };
 
   const visitIsTerminal = visit
     ? visit.status === 'Completed' || visit.status === 'Cancelled'
@@ -105,6 +122,7 @@ export function VisitDetailDrawer({
       );
       setOrderDraft(visit.orderItems ?? []);
       setDiscountDraft(initialDiscountForVisit(visit));
+      setDispatchDateDraft(resolveInitialDispatch(visit));
       setNewMappingDraft([]);
     }
   }, [visit?.id, initialEditOrder]);
@@ -114,6 +132,7 @@ export function VisitDetailDrawer({
       setNotesDraft(visit.notes);
       setOrderDraft(visit.orderItems ?? []);
       setDiscountDraft(initialDiscountForVisit(visit));
+      setDispatchDateDraft(resolveInitialDispatch(visit));
     }
   }, [visit]);
 
@@ -147,12 +166,19 @@ export function VisitDetailDrawer({
             discountType: orderSummary.discountType,
             discountPercent: orderSummary.discountPercent,
             discountAmount: orderSummary.discountAmount,
+            dispatchDate: visit.dispatchDate || '',
             notes: visit.notes,
           },
           COMPANY_PROFILE.name,
           COMPANY_PROFILE.address
         )
       : null;
+
+  const defaultDispatchInfo = getDefaultDispatchDateForDealer(
+    dealer,
+    route ? [route] : [],
+    visit.date || todayIso
+  );
 
   const handleSaveNotes = () => {
     onUpdateNotes(visit.id, notesDraft.trim());
@@ -173,12 +199,19 @@ export function VisitDetailDrawer({
               discountAmount: draftSummary.discountAmount,
             }
           : DEFAULT_ORDER_DISCOUNT;
+      const nextDispatch =
+        orderDraft.length > 0
+          ? /^\d{4}-\d{2}-\d{2}$/.test(dispatchDateDraft.trim())
+            ? dispatchDateDraft.trim()
+            : defaultDispatchInfo.date
+          : '';
       await onUpdateVisitOrder(
         visit,
         orderDraft,
         nextTotal,
         newMappingDraft,
-        nextDiscount
+        nextDiscount,
+        nextDispatch
       );
       setEditingOrder(false);
       setNewMappingDraft([]);
@@ -238,6 +271,14 @@ export function VisitDetailDrawer({
                 {visit.orderValue > 0 ? formatCurrency(visit.orderValue) : '—'}
               </dd>
             </div>
+            {visit.dispatchDate && (
+              <div>
+                <dt className="text-slate-500">Dispatch Date</dt>
+                <dd className="mt-1 font-mono font-medium text-slate-900 tabular-nums">
+                  {formatShortDate(visit.dispatchDate, todayIso)}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="text-slate-500">Check-in / Out</dt>
               <dd className="mt-1 font-mono text-slate-900 tabular-nums">
@@ -290,6 +331,7 @@ export function VisitDetailDrawer({
                     } else {
                       setOrderDraft(visit.orderItems ?? []);
                       setDiscountDraft(initialDiscountForVisit(visit));
+                      setDispatchDateDraft(resolveInitialDispatch(visit));
                       setNewMappingDraft([]);
                       setEditingOrder(true);
                     }
@@ -322,6 +364,31 @@ export function VisitDetailDrawer({
                   onChangeNewlyMappedProductIds={setNewMappingDraft}
                   onChangeDiscount={setDiscountDraft}
                 />
+                {orderDraft.length > 0 && (
+                  <div className="pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="drawer-dispatch-date"
+                        className="text-xs font-medium text-slate-700"
+                      >
+                        Date of Dispatch
+                      </label>
+                      <span className="text-[11px] text-slate-500">
+                        {defaultDispatchInfo.isRouteScheduled
+                          ? `Next route day: ${defaultDispatchInfo.visitDay} (${defaultDispatchInfo.date})`
+                          : `Default next day (${defaultDispatchInfo.date})`}
+                      </span>
+                    </div>
+                    <input
+                      id="drawer-dispatch-date"
+                      data-testid="drawer-dispatch-date"
+                      type="date"
+                      value={dispatchDateDraft}
+                      onChange={(e) => setDispatchDateDraft(e.target.value)}
+                      className="w-full sm:w-56 px-3 py-1.5 text-xs font-mono tabular-nums text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+                    />
+                  </div>
+                )}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
@@ -330,6 +397,7 @@ export function VisitDetailDrawer({
                       setEditingOrder(false);
                       setOrderDraft(visit.orderItems ?? []);
                       setDiscountDraft(initialDiscountForVisit(visit));
+                      setDispatchDateDraft(resolveInitialDispatch(visit));
                       setNewMappingDraft([]);
                     }}
                     className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"

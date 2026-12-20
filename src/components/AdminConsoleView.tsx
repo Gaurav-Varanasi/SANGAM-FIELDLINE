@@ -96,7 +96,7 @@ import { MonthlySummaryView } from './MonthlySummaryView';
 import { ProductsView } from './ProductsView';
 import { AdminRoleManagementView } from './AdminRoleManagementView';
 import {
-  ASSIGNABLE_FIELD_ROLES,
+  CANONICAL_ROLES,
   ROLE_META,
   formatRoleBadge,
   getEligibleManagers,
@@ -644,7 +644,6 @@ export function AdminConsoleView({
       users.filter(
         (u) =>
           !isLegacyGoogleUser(u) &&
-          isFieldRole(u) &&
           u.uid !== currentUserId &&
           (!primaryAdminUid || u.uid !== primaryAdminUid)
       ),
@@ -1299,11 +1298,8 @@ export function AdminConsoleView({
                     const lockRole = isPrimaryOwner || isSelf;
                     const blocked = !isPrimaryOwner && isUserBlocked(user);
                     const canonicalRole = normalizeUserRole(user.role);
-                    const isExistingAdmin = canonicalRole === 'ADMIN';
-                    const lockRoleSelect = lockRole || isExistingAdmin;
-                    const roleOptions = isExistingAdmin
-                      ? (['ADMIN'] as const)
-                      : ASSIGNABLE_FIELD_ROLES;
+                    const lockRoleSelect = lockRole;
+                    const roleOptions = CANONICAL_ROLES;
                     const eligibleManagers = getEligibleManagers(
                       users,
                       canonicalRole,
@@ -1452,7 +1448,7 @@ export function AdminConsoleView({
                                 <span>Activate Login</span>
                               </button>
                             )}
-                            {!isLegacy && !lockRoleSelect && isFieldRole(user) && onRegenerateUserPassword && (
+                            {!isLegacy && !lockRole && onRegenerateUserPassword && (
                               <button
                                 type="button"
                                 onClick={() => setRegeneratingUser(user)}
@@ -1567,10 +1563,7 @@ export function AdminConsoleView({
                 {pendingInvites.map((invite) => {
                   const blocked = isUserBlocked(invite);
                   const canonicalRole = normalizeUserRole(invite.role);
-                  const isExistingAdmin = canonicalRole === 'ADMIN';
-                  const inviteRoleOptions = isExistingAdmin
-                    ? (['ADMIN'] as const)
-                    : ASSIGNABLE_FIELD_ROLES;
+                  const inviteRoleOptions = CANONICAL_ROLES;
                   const eligibleManagers = getEligibleManagers(users, canonicalRole);
                   return (
                     <tr
@@ -1600,7 +1593,6 @@ export function AdminConsoleView({
                         <select
                           aria-label={`Role for invited user ${invite.displayName}`}
                           value={canonicalRole}
-                          disabled={isExistingAdmin}
                           onChange={(e) =>
                             void onUpdateInviteRole(invite, e.target.value as UserRole)
                           }

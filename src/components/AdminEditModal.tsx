@@ -23,7 +23,7 @@ import {
   validateUserEditInput,
 } from '../utils/visitLogic';
 import {
-  ASSIGNABLE_FIELD_ROLES,
+  CANONICAL_ROLES,
   ROLE_META,
   formatRoleBadge,
   getEligibleManagers,
@@ -183,12 +183,7 @@ export function AdminEditModal({
     if (target.type === 'user') {
       const existingRole = normalizeUserRole(target.user.role);
       const requestedRole = normalizeUserRole(userForm.role);
-      const effectiveRole =
-        target.lockAccess || existingRole === 'ADMIN'
-          ? existingRole
-          : requestedRole === 'ADMIN'
-            ? existingRole
-            : requestedRole;
+      const effectiveRole = target.lockAccess ? existingRole : requestedRole;
       const field = isFieldRole({ role: effectiveRole });
       const nextInput: UserEditFormInput = {
         ...userForm,
@@ -217,14 +212,7 @@ export function AdminEditModal({
     }
 
     if (target.type === 'invite') {
-      const existingRole = normalizeUserRole(target.invite.role);
-      const requestedRole = normalizeUserRole(userForm.role);
-      const effectiveRole =
-        existingRole === 'ADMIN'
-          ? existingRole
-          : requestedRole === 'ADMIN'
-            ? existingRole
-            : requestedRole;
+      const effectiveRole = normalizeUserRole(userForm.role);
       const field = isFieldRole({ role: effectiveRole });
       const nextInput: UserEditFormInput = {
         ...userForm,
@@ -410,14 +398,7 @@ export function AdminEditModal({
                     Role
                   </label>
                   {(() => {
-                    const isExistingAdmin =
-                      (target.type === 'user' && normalizeUserRole(target.user.role) === 'ADMIN') ||
-                      (target.type === 'invite' && normalizeUserRole(target.invite.role) === 'ADMIN');
-                    const roleLocked =
-                      isExistingAdmin || (target.type === 'user' && target.lockAccess);
-                    const roleOptions = isExistingAdmin
-                      ? (['ADMIN'] as const)
-                      : ASSIGNABLE_FIELD_ROLES;
+                    const roleLocked = target.type === 'user' && target.lockAccess;
                     return (
                       <select
                         id="edit-user-role"
@@ -440,7 +421,7 @@ export function AdminEditModal({
                         }}
                         className={INPUT_CLASS}
                       >
-                        {roleOptions.map((r) => (
+                        {CANONICAL_ROLES.map((r) => (
                           <option key={r} value={r}>
                             {r} — {ROLE_META[r].title}
                           </option>

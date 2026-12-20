@@ -81,14 +81,19 @@ service cloud.firestore {
         (!('mobile' in changed) || (incoming().mobile is string && incoming().mobile.size() <= 20)) &&
         (!('contactEmail' in changed) || isValidOptionalContactEmail(incoming().contactEmail)) &&
         (!('displayName' in changed) || (incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 100)) &&
-        (!('role' in changed) || (isValidRole(incoming().role) && (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))))) &&
-        (!('status' in changed) || incoming().status in ['active', 'blocked']) &&
+        (!('role' in changed) || (isValidRole(incoming().role) && request.auth.uid != userId && !isProtectedPrimaryAdmin(userId))) &&
+        (!('status' in changed) || (incoming().status in ['active', 'blocked'] && request.auth.uid != userId && !isProtectedPrimaryAdmin(userId))) &&
         (!('hqId' in changed) || (isOptionalValidId(incoming().hqId) && (incoming().hqId == '' || isFieldRole(incoming().role)))) &&
         (!('hqName' in changed) || (incoming().hqName is string && incoming().hqName.size() <= 100)) &&
         (!('managerId' in changed) || (isOptionalValidId(incoming().managerId) && (incoming().managerId == '' || incoming().managerId != userId))) &&
         (!('managerName' in changed) || (incoming().managerName is string && incoming().managerName.size() <= 100)) &&
         (!('supervisorIds' in changed) || isValidSupervisorIdList(incoming().supervisorIds)) &&
         (!('assignedRouteIds' in changed) || isValidRouteIdList(incoming().assignedRouteIds));
+    }
+
+    function isProtectedPrimaryAdmin(userId) {
+      return exists(/databases/$(database)/documents/system/authConfig) &&
+        get(/databases/$(database)/documents/system/authConfig).data.primaryAdminUid == userId;
     }
 
     function isPrimaryAdminBootstrapUser() {
@@ -465,25 +470,27 @@ service cloud.firestore {
         );
     }
 
-    function canAdminUpdateDealer(data) {
-      return (!('routeId' in data) || data.routeId == '')
-        ? isHqValidForDealer(data, null, null, true)
-        : (
-            exists(/databases/$(database)/documents/routes/$(data.routeId)) &&
-            isHqValidForDealer(
-              data,
-              get(/databases/$(database)/documents/routes/$(data.routeId)).data,
-              null,
-              true
+    function canAdminUpdateDealer(data, prev) {
+      return data.diff(prev).affectedKeys().hasOnly(['productIds', 'updatedAt']) || (
+        (!('routeId' in data) || data.routeId == '')
+          ? isHqValidForDealer(data, null, null, true)
+          : (
+              exists(/databases/$(database)/documents/routes/$(data.routeId)) &&
+              isHqValidForDealer(
+                data,
+                get(/databases/$(database)/documents/routes/$(data.routeId)).data,
+                null,
+                true
+              )
             )
-          );
+      );
     }
 
     function canUpdateDealer() {
       let data = incoming();
       let prev = existing();
       return (isVerifiedGoogleAuth() && request.auth.token.email.lower() == 'gaurav.vns90@gmail.com')
-        ? canAdminUpdateDealer(data)
+        ? canAdminUpdateDealer(data, prev)
         : ((isVerifiedGoogleAuth() || isPasswordAuth()) && canNonRootUpdateDealer(data, prev));
     }
 
@@ -493,7 +500,7 @@ service cloud.firestore {
         (selfDoc != null && isAdminProfileData(selfDoc)) ||
         (isPasswordAuth() && selfDoc == null && isPrimaryAdminBootstrapUser())
       )
-        ? canAdminUpdateDealer(data)
+        ? canAdminUpdateDealer(data, prev)
         : (
             isPasswordAuth() &&
             selfDoc != null &&
@@ -1073,7 +1080,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
-        'discountType', 'discountPercent', 'discountAmount',
+        'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
         'notes', 'outcome', 'ownerId', 'createdAt', 'updatedAt'
       ]) &&
       data.dealerId is string && data.dealerId.size() >= 1 && data.dealerId.size() <= 128 &&
@@ -1088,16 +1095,36 @@ service cloud.firestore {
       data.status in ['Scheduled', 'In Progress', 'Completed', 'Cancelled'] &&
       data.checkInTime is string && (data.checkInTime == '' || data.checkInTime.size() == 5) &&
       data.checkOutTime is string && (data.checkOutTime == '' || data.checkOutTime.size() == 5) &&
-      data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 100000000 &&
+      data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 200000000 &&
       (!('orderItems' in data) || isValidOrderItemList(data.orderItems)) &&
       (!('discountType' in data) || data.discountType in ['percent', 'amount']) &&
       (!('discountPercent' in data) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
       (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
+      (!('dispatchDate' in data) || isOptionalIsoDate(data.dispatchDate)) &&
       data.notes is string && data.notes.size() <= 2000 &&
       data.outcome is string && data.outcome.size() <= 500 &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
+    }
+
+    function isValidVisitOrderFieldUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return data.updatedAt == request.time &&
+        !('createdAt' in changed) &&
+        !('dealerId' in changed) &&
+        !('ownerId' in changed) &&
+        changed.hasOnly([
+          'orderValue', 'orderItems',
+          'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
+          'updatedAt'
+        ]) &&
+        (!('orderValue' in changed) || (data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 200000000)) &&
+        (!('orderItems' in changed) || isValidOrderItemList(data.orderItems)) &&
+        (!('discountType' in changed) || data.discountType in ['percent', 'amount']) &&
+        (!('discountPercent' in changed) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
+        (!('discountAmount' in changed) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
+        (!('dispatchDate' in changed) || isOptionalIsoDate(data.dispatchDate));
     }
 
     function isValidFollowUp(data) {
@@ -1199,7 +1226,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(employeeId);
     }
 
-    // --- Collection: /users/{userId} (Admin-Provisioned Field Users Only, No Adding/Promoting Admins) ---
+    // --- Collection: /users/{userId} (Admin-Provisioned Users — MR, ASM, ZSM, ADMIN) ---
     match /users/{userId} {
       // Signed-in accounts can check their own profile doc so the UI detects unauthorized, non-admin, or blocked accounts cleanly.
       allow get: if isValidId(userId) && (
@@ -1220,7 +1247,7 @@ service cloud.firestore {
         ('managerId' in resource.data && isSubordinateUid(resource.data.managerId))
       );
 
-      // Admins can ONLY create field users (MR, ASM, ZSM) — creating new ADMIN users is strictly forbidden.
+      // Verified Admins can create accounts with any canonical/valid role (MR, ASM, ZSM, ADMIN), including during password rotation.
       // The workspace owner's verified Google account may initialize only its own ADMIN profile doc if absent.
       allow create: if isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
@@ -1229,7 +1256,7 @@ service cloud.firestore {
         (
           (
             isAdmin() &&
-            isFieldRole(incoming().role)
+            isValidRole(incoming().role)
           ) ||
           (
             isVerifiedGoogleAuth() &&
@@ -1311,7 +1338,14 @@ service cloud.firestore {
             isValidAdminUserFieldPatch(userId) ||
             (
               isValidUserProfile(incoming(), userId) &&
-              (!isAdminRoleValue(incoming().role) || ('role' in existing() && isAdminRoleValue(existing().role))) &&
+              (
+                (!('role' in existing()) || incoming().role == existing().role) ||
+                (request.auth.uid != userId && !isProtectedPrimaryAdmin(userId))
+              ) &&
+              (
+                (!('status' in existing()) || incoming().status == existing().status) ||
+                (request.auth.uid != userId && !isProtectedPrimaryAdmin(userId))
+              ) &&
               (incoming().hqId == '' || isFieldRole(incoming().role) || ('hqId' in existing() && incoming().hqId == existing().hqId)) &&
               (!('uid' in existing()) || incoming().uid == existing().uid) &&
               (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
@@ -1322,10 +1356,10 @@ service cloud.firestore {
         )
       );
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId && !isProtectedPrimaryAdmin(userId);
     }
 
-    // --- Collection: /userInvites/{inviteId} (Legacy Invite Cleanup — Admin Only, Field Roles Only) ---
+    // --- Collection: /userInvites/{inviteId} (Legacy Invite Management — Admin Only) ---
     match /userInvites/{inviteId} {
       allow get: if isAdmin() && isValidId(inviteId);
       allow list: if isAdmin();
@@ -1333,7 +1367,7 @@ service cloud.firestore {
       allow create: if isAdmin() &&
         isValidId(inviteId) &&
         isValidUserInvite(incoming(), inviteId) &&
-        isFieldRole(incoming().role) &&
+        isValidRole(incoming().role) &&
         incoming().invitedBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -1341,7 +1375,7 @@ service cloud.firestore {
       allow update: if isAdmin() &&
         isValidId(inviteId) &&
         isValidUserInvite(incoming(), inviteId) &&
-        isFieldRole(incoming().role) &&
+        isValidRole(incoming().role) &&
         incoming().email == existing().email &&
         incoming().invitedBy == existing().invitedBy &&
         incoming().createdAt == existing().createdAt &&
@@ -1530,6 +1564,21 @@ service cloud.firestore {
         isValidId(visitId) && (
           isAdminOwnershipTransfer() ||
           (
+            isValidVisitOrderFieldUpdate(incoming(), existing()) &&
+            (
+              isAdmin() ||
+              (
+                (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+                existing().status in ['Scheduled', 'In Progress']
+              ) ||
+              (
+                isSupervisorUser() &&
+                isSubordinateUid(existing().ownerId) &&
+                existing().status == 'Completed'
+              )
+            )
+          ) ||
+          (
         isValidVisit(incoming()) &&
         (incoming().ownerId == existing().ownerId || isAdmin()) &&
         incoming().dealerId == existing().dealerId &&
@@ -1552,7 +1601,7 @@ service cloud.firestore {
                 incoming().status == 'Completed' &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
-                  'discountType', 'discountPercent', 'discountAmount',
+                  'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
                   'outcome', 'notes', 'updatedAt'
                 ])
               ) ||
@@ -1572,7 +1621,7 @@ service cloud.firestore {
                 incoming().status == existing().status &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'orderValue', 'orderItems',
-                  'discountType', 'discountPercent', 'discountAmount',
+                  'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
                   'updatedAt'
                 ])
               )
@@ -1586,7 +1635,7 @@ service cloud.firestore {
             incoming().status == 'Completed' &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'orderValue', 'orderItems',
-              'discountType', 'discountPercent', 'discountAmount',
+              'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
               'updatedAt'
             ])
           )

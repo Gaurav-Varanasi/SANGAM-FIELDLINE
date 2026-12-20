@@ -47,6 +47,7 @@ export type NavSection =
   | 'overview'
   | 'visits'
   | 'create-visit-log'
+  | 'orders'
   | 'dealers'
   | 'map'
   | 'followups'
@@ -226,6 +227,7 @@ export interface Visit {
   discountType?: OrderDiscountType;
   discountPercent?: number;
   discountAmount?: number;
+  dispatchDate?: string; // YYYY-MM-DD or ''
   notes: string;
   outcome: string;
   ownerId: string;
@@ -255,6 +257,7 @@ export interface VisitFormInput {
   discountType?: OrderDiscountType;
   discountPercent?: number;
   discountAmount?: number;
+  dispatchDate?: string;
   newlyMappedProductIds?: string[];
   notes: string;
   followUpTitle?: string;

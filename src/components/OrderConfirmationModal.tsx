@@ -120,6 +120,14 @@ export function OrderConfirmationModal({
                 <span className="font-mono tabular-nums">
                   {formatShortDate(order.date, todayIso)}
                 </span>
+                {order.dispatchDate && /^\d{4}-\d{2}-\d{2}$/.test(order.dispatchDate) && (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <span className="font-medium text-slate-700 font-mono tabular-nums">
+                      Dispatch: {formatShortDate(order.dispatchDate, todayIso)}
+                    </span>
+                  </>
+                )}
                 {order.salespersonName ? ` · ${order.salespersonName}` : ''}
               </p>
             </div>

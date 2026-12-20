@@ -17,6 +17,7 @@ import {
   getCurrentTimeHHMM,
   getDealersForSelectedPersonAndRoute,
   getDealersForTelephonicOrder,
+  getDefaultDispatchDateForDealer,
   getRoutesAssignedToPerson,
   validateVisitInput,
 } from '../utils/visitLogic';
@@ -86,6 +87,8 @@ export function VisitModal({
     DEFAULT_ORDER_DISCOUNT
   );
   const [newlyMappedProductIds, setNewlyMappedProductIds] = useState<string[]>([]);
+  const [dispatchDate, setDispatchDate] = useState('');
+  const [dispatchDateTouched, setDispatchDateTouched] = useState(false);
   const [notes, setNotes] = useState('');
   const [followUpTitle, setFollowUpTitle] = useState('');
   const [followUpDueDate, setFollowUpDueDate] = useState('');
@@ -162,6 +165,10 @@ export function VisitModal({
       setOrderItems([]);
       setOrderDiscount(DEFAULT_ORDER_DISCOUNT);
       setNewlyMappedProductIds([]);
+      setDispatchDate(
+        getDefaultDispatchDateForDealer(initialDealer, routes, todayIso).date
+      );
+      setDispatchDateTouched(false);
       setNotes('');
       setFollowUpTitle('');
       setFollowUpDueDate('');
@@ -292,6 +299,18 @@ export function VisitModal({
   );
   const autoOrderTotal = orderSummary.grandTotal;
 
+  const defaultDispatchInfo = useMemo(
+    () => getDefaultDispatchDateForDealer(selectedDealer, routes, date),
+    [selectedDealer, routes, date]
+  );
+
+  // Keep dispatch date synced to the next visiting day of the route until manually changed
+  useEffect(() => {
+    if (open && !dispatchDateTouched) {
+      setDispatchDate(defaultDispatchInfo.date);
+    }
+  }, [open, dispatchDateTouched, defaultDispatchInfo.date]);
+
   if (!open) return null;
 
   const selectedRouteObj =
@@ -308,9 +327,20 @@ export function VisitModal({
   const isTelephonicSubmission =
     isTelephonicMode || purpose === 'Telephonic Order';
 
+  const numericOrderVal = hasOrderItems
+    ? autoOrderTotal
+    : Number(orderValue || 0);
+  const hasAnyOrder = hasOrderItems || (Number.isFinite(numericOrderVal) && numericOrderVal > 0);
+  const showDispatchField =
+    isTelephonicSubmission || purpose === 'Order Collection' || hasAnyOrder;
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const resolvedOrderValue = hasOrderItems ? String(autoOrderTotal) : orderValue;
+    const resolvedDispatchDate =
+      hasAnyOrder || (showDispatchField && hasAnyOrder)
+        ? dispatchDate.trim() || defaultDispatchInfo.date
+        : '';
     const input: VisitFormInput = {
       dealerId,
       assignedOwnerId:
@@ -324,6 +354,7 @@ export function VisitModal({
       discountType: hasOrderItems ? orderSummary.discountType : 'percent',
       discountPercent: hasOrderItems ? orderSummary.discountPercent : 0,
       discountAmount: hasOrderItems ? orderSummary.discountAmount : 0,
+      dispatchDate: resolvedDispatchDate,
       newlyMappedProductIds,
       notes,
       followUpTitle,
@@ -601,11 +632,18 @@ export function VisitModal({
               id="visit-dealer"
               value={dealerId}
               onChange={(e) => {
-                setDealerId(e.target.value);
+                const nextDealerId = e.target.value;
+                setDealerId(nextDealerId);
                 setOrderItems([]);
                 setOrderDiscount(DEFAULT_ORDER_DISCOUNT);
                 setNewlyMappedProductIds([]);
+                const nextDealer = dealers.find((d) => d.id === nextDealerId);
+                setDispatchDate(
+                  getDefaultDispatchDateForDealer(nextDealer, routes, date).date
+                );
+                setDispatchDateTouched(false);
                 if (errors.dealerId) setErrors((prev) => ({ ...prev, dealerId: '' }));
+                if (errors.dispatchDate) setErrors((prev) => ({ ...prev, dispatchDate: '' }));
               }}
               className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
             >
@@ -848,6 +886,58 @@ export function VisitModal({
               <p className="mt-1 text-xs text-red-600">{errors.orderValue}</p>
             )}
           </div>
+
+          {showDispatchField && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="visit-dispatch-date"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Date of Dispatch{hasAnyOrder ? ' *' : ''}
+                </label>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                  <span>
+                    {defaultDispatchInfo.isRouteScheduled
+                      ? `Default: next route day (${defaultDispatchInfo.visitDay})`
+                      : 'Default: next day (flexible route)'}
+                  </span>
+                  {dispatchDateTouched && dispatchDate !== defaultDispatchInfo.date && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDispatchDate(defaultDispatchInfo.date);
+                        setDispatchDateTouched(false);
+                        if (errors.dispatchDate) {
+                          setErrors((prev) => ({ ...prev, dispatchDate: '' }));
+                        }
+                      }}
+                      className="font-medium text-slate-800 underline underline-offset-2 hover:text-slate-600 whitespace-nowrap"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                id="visit-dispatch-date"
+                data-testid="visit-dispatch-date"
+                type="date"
+                value={dispatchDate}
+                onChange={(e) => {
+                  setDispatchDate(e.target.value);
+                  setDispatchDateTouched(true);
+                  if (errors.dispatchDate) {
+                    setErrors((prev) => ({ ...prev, dispatchDate: '' }));
+                  }
+                }}
+                className="w-full sm:w-64 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+              />
+              {errors.dispatchDate && (
+                <p className="mt-1 text-xs text-red-600">{errors.dispatchDate}</p>
+              )}
+            </div>
+          )}
 
           <div>
             <label

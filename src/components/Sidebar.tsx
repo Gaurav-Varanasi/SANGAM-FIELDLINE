@@ -16,6 +16,7 @@ import {
   Pencil,
   Route as RouteIcon,
   Shield,
+  ShoppingBag,
   Tags,
   Users,
   X,
@@ -46,6 +47,7 @@ interface SidebarProps {
   isAdmin: boolean;
   counts: {
     todayVisits: number;
+    todayOrders?: number;
     openFollowUps: number;
     dealers: number;
     products: number;
@@ -72,6 +74,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', label: 'Dashboard', icon: LayoutGrid },
   { id: 'visits', label: 'Visits', icon: CalendarCheck2 },
   { id: 'create-visit-log', label: 'Create Visit Log', icon: ClipboardPlus },
+  { id: 'orders', label: 'Orders', icon: ShoppingBag },
   { id: 'dealers', label: 'Dealers', icon: Building2 },
   { id: 'map', label: 'Field Map', icon: MapIcon },
   { id: 'followups', label: 'Follow-ups', icon: CheckSquare },
@@ -123,6 +126,7 @@ export function Sidebar({
   );
   const getCount = (id: NavSection): number | null => {
     if (id === 'visits') return counts.todayVisits;
+    if (id === 'orders') return counts.todayOrders ?? 0;
     if (id === 'dealers') return counts.dealers;
     if (id === 'followups') return counts.openFollowUps;
     if (id === 'pricelist') return counts.products;

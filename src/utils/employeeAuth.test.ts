@@ -93,32 +93,32 @@ test('validateEmployeeLoginInput blocks email login and enforces credentials', (
   assert.deepEqual(valid, {});
 });
 
-test('validateCreateUserInput validates mobile, uniqueness, password, and blocks adding new Admins', () => {
-  const adminRoleAttempt = validateCreateUserInput(
+test('validateCreateUserInput validates mobile, uniqueness, password, and role including ADMIN', () => {
+  const validAdmin = validateCreateUserInput(
     {
       employeeId: 'EMP010',
-      displayName: 'Rogue Admin',
+      displayName: 'Co-Admin User',
       mobile: '9876543210',
       password: 'User@123',
       role: 'ADMIN',
-      hqId: 'hq_1',
+      hqId: '',
     },
     []
   );
-  assert.match(adminRoleAttempt.role, /New Admins cannot be added/i);
+  assert.deepEqual(validAdmin, {});
 
-  const legacyManagerAttempt = validateCreateUserInput(
+  const invalidRoleAttempt = validateCreateUserInput(
     {
       employeeId: 'EMP011',
-      displayName: 'Legacy Manager',
+      displayName: 'Invalid Role User',
       mobile: '9876543210',
       password: 'User@123',
-      role: 'manager',
+      role: 'SUPERUSER' as never,
       hqId: 'hq_1',
     },
     []
   );
-  assert.match(legacyManagerAttempt.role, /New Admins cannot be added/i);
+  assert.match(invalidRoleAttempt.role, /Choose a valid role/i);
 
   const validMr = validateCreateUserInput(
     {

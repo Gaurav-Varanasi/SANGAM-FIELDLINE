@@ -21,6 +21,7 @@ export const ROOT_BACK_EXIT_WINDOW_MS = 2500;
 const VALID_NAV_SECTIONS: ReadonlySet<string> = new Set<NavSection>([
   'overview',
   'create-visit-log',
+  'orders',
   'visits',
   'dealers',
   'map',

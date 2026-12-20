@@ -40,3 +40,53 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Dealer-wise A5 Landscape Order Copy printing */
+.print-a5-portal {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A5 landscape;
+    margin: 6mm;
+  }
+
+  body.printing-a5-orders {
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  body.printing-a5-orders > *:not(.print-a5-portal) {
+    display: none !important;
+  }
+
+  body.printing-a5-orders .print-a5-portal {
+    display: block !important;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body.printing-a5-orders .print-a5-page {
+    width: 198mm;
+    min-height: 134mm;
+    break-after: page;
+    page-break-after: always;
+    box-sizing: border-box;
+  }
+
+  body.printing-a5-orders .print-a5-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  body.printing-a5-orders .a5-order-slip {
+    border: 0.5pt solid #cbd5e1 !important;
+    min-height: 134mm;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}
+

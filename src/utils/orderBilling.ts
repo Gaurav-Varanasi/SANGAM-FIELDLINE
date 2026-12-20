@@ -308,6 +308,7 @@ export interface OrderConfirmationData {
   discountType?: OrderDiscountType;
   discountPercent?: number;
   discountAmount?: number;
+  dispatchDate?: string;
   notes?: string;
 }
 
@@ -357,6 +358,9 @@ export function formatOrderWhatsAppMessage(
     lines.push(`Order Type: Telephonic Order`);
   }
   lines.push(`Date: ${formatReadableOrderDate(order.date)}`);
+  if (order.dispatchDate && /^\d{4}-\d{2}-\d{2}$/.test(order.dispatchDate)) {
+    lines.push(`Dispatch Date: ${formatReadableOrderDate(order.dispatchDate)}`);
+  }
   if (order.salespersonName) {
     lines.push(`Salesperson: ${order.salespersonName}`);
   }

@@ -5,10 +5,14 @@ import {
   OrderDiscountInput,
   OrderDiscountType,
   Product,
+  Route,
   Visit,
   VisitOrderItem,
 } from '../types';
-import { formatCurrencyExact } from '../utils/visitLogic';
+import {
+  formatCurrencyExact,
+  getDefaultDispatchDateForDealer,
+} from '../utils/visitLogic';
 import {
   DEFAULT_ORDER_DISCOUNT,
   calculateOrderSummary,
@@ -18,6 +22,7 @@ import { VisitOrderEditor } from './VisitOrderEditor';
 interface CompleteVisitModalProps {
   visit: Visit | null;
   dealer?: Dealer;
+  routes?: Route[];
   products: Product[];
   todayIso: string;
   onClose: () => void;
@@ -28,6 +33,7 @@ interface CompleteVisitModalProps {
     discountType?: OrderDiscountType;
     discountPercent?: number;
     discountAmount?: number;
+    dispatchDate?: string;
     newlyMappedProductIds: string[];
     outcome: string;
     notes: string;
@@ -39,6 +45,7 @@ interface CompleteVisitModalProps {
 export function CompleteVisitModal({
   visit,
   dealer,
+  routes = [],
   products,
   todayIso,
   onClose,
@@ -49,12 +56,24 @@ export function CompleteVisitModal({
   const [orderDiscount, setOrderDiscount] = useState<OrderDiscountInput>(
     DEFAULT_ORDER_DISCOUNT
   );
+  const [dispatchDate, setDispatchDate] = useState('');
+  const [dispatchDateTouched, setDispatchDateTouched] = useState(false);
   const [newlyMappedProductIds, setNewlyMappedProductIds] = useState<string[]>([]);
   const [outcome, setOutcome] = useState('');
   const [notes, setNotes] = useState('');
   const [followUpTitle, setFollowUpTitle] = useState('');
   const [followUpDueDate, setFollowUpDueDate] = useState(todayIso);
   const [error, setError] = useState('');
+
+  const defaultDispatchInfo = useMemo(
+    () =>
+      getDefaultDispatchDateForDealer(
+        dealer,
+        routes,
+        visit?.date || todayIso
+      ),
+    [dealer, routes, visit?.date, todayIso]
+  );
 
   useEffect(() => {
     if (visit) {
@@ -65,6 +84,19 @@ export function CompleteVisitModal({
         discountPercent: visit.discountPercent ?? 0,
         discountAmount: visit.discountAmount ?? 0,
       });
+      const existingDispatch =
+        visit.dispatchDate && /^\d{4}-\d{2}-\d{2}$/.test(visit.dispatchDate)
+          ? visit.dispatchDate
+          : '';
+      setDispatchDate(
+        existingDispatch ||
+          getDefaultDispatchDateForDealer(
+            dealer,
+            routes,
+            visit.date || todayIso
+          ).date
+      );
+      setDispatchDateTouched(Boolean(existingDispatch));
       setNewlyMappedProductIds([]);
       setOrderValue(visit.orderValue > 0 ? String(visit.orderValue) : '');
       setOutcome(visit.outcome ?? '');
@@ -81,6 +113,16 @@ export function CompleteVisitModal({
     [orderItems, orderDiscount]
   );
   const autoOrderTotal = orderSummary.grandTotal;
+  const numericOrderVal = hasOrderItems
+    ? autoOrderTotal
+    : Number(orderValue || 0);
+  const hasAnyOrder =
+    hasOrderItems || (Number.isFinite(numericOrderVal) && numericOrderVal > 0);
+  const showDispatchField =
+    hasAnyOrder ||
+    visit?.purpose === 'Order Collection' ||
+    visit?.purpose === 'Telephonic Order' ||
+    Boolean(visit?.dispatchDate);
 
   if (!visit) return null;
 
@@ -95,6 +137,11 @@ export function CompleteVisitModal({
       setError('Order value must be a valid non-negative number.');
       return;
     }
+    const trimmedDispatch = dispatchDate.trim();
+    if (trimmedDispatch && !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDispatch)) {
+      setError('Please select a valid dispatch date.');
+      return;
+    }
     if (followUpTitle.trim() && !followUpDueDate.trim()) {
       setError('Please select a due date for the follow-up task.');
       return;
@@ -107,6 +154,8 @@ export function CompleteVisitModal({
       discountType: hasOrderItems ? orderSummary.discountType : 'percent',
       discountPercent: hasOrderItems ? orderSummary.discountPercent : 0,
       discountAmount: hasOrderItems ? orderSummary.discountAmount : 0,
+      dispatchDate:
+        numericOrder > 0 ? trimmedDispatch || defaultDispatchInfo.date : '',
       newlyMappedProductIds,
       outcome: outcome.trim(),
       notes: notes.trim(),
@@ -226,6 +275,51 @@ export function CompleteVisitModal({
               </div>
             )}
           </div>
+
+          {showDispatchField && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="complete-dispatch-date"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Date of Dispatch{hasAnyOrder ? ' *' : ''}
+                </label>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                  <span>
+                    {defaultDispatchInfo.isRouteScheduled
+                      ? `Default: next route day (${defaultDispatchInfo.visitDay})`
+                      : 'Default: next day (flexible route)'}
+                  </span>
+                  {dispatchDateTouched && dispatchDate !== defaultDispatchInfo.date && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDispatchDate(defaultDispatchInfo.date);
+                        setDispatchDateTouched(false);
+                        setError('');
+                      }}
+                      className="font-medium text-slate-800 underline underline-offset-2 hover:text-slate-600 whitespace-nowrap"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                id="complete-dispatch-date"
+                data-testid="complete-dispatch-date"
+                type="date"
+                value={dispatchDate}
+                onChange={(e) => {
+                  setDispatchDate(e.target.value);
+                  setDispatchDateTouched(true);
+                  setError('');
+                }}
+                className="w-full sm:w-64 px-3 py-2 text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+              />
+            </div>
+          )}
 
           <div>
             <label
