@@ -460,6 +460,15 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
       !validFollowUpBlock.includes('isSubordinateUid('),
     'Visit+productIds+followUp batch writes must use route-first short-circuiting, productIds fast-path, and pure-static isValidFollowUp with canCreateFollowUp()'
   );
+
+  // 40. Order dispatchStatus validation & owner/supervisor/admin update path on non-cancelled orders
+  assert.ok(
+    rules.includes('function isValidVisitDispatchStatusUpdate(data, prev)') &&
+      rules.includes("data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold']") &&
+      visitsBlock.includes('isValidVisitDispatchStatusUpdate(incoming(), existing())') &&
+      visitsBlock.includes("existing().status != 'Cancelled'"),
+    'Visits rules must validate dispatchStatus enum and allow owner/supervisor/admin updates on non-cancelled orders'
+  );
 });
 
 

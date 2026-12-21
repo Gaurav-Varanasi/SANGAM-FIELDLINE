@@ -485,6 +485,11 @@
           "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
           "description": "Optional target date of dispatch (YYYY-MM-DD) for an order; defaults to the next visiting day of the dealer's route."
         },
+        "dispatchStatus": {
+          "type": "string",
+          "enum": ["Pending", "Packed", "Dispatched", "Delivered", "Hold"],
+          "description": "Optional fulfillment/dispatch status for an order; defaults to Pending when absent."
+        },
         "notes": {
           "type": "string",
           "maxLength": 2000

@@ -7,6 +7,7 @@ import {
   buildDealerOrderCopiesA5Pdf,
   formatDateOrdersCsv,
   getAvailableOrderDates,
+  normalizeDispatchStatus,
 } from './ordersTab.ts';
 import {
   getDefaultDispatchDateForDealer,
@@ -504,5 +505,68 @@ test('buildDateOrdersReport and getAvailableOrderDates filter by dispatchDate wh
     'Lanka, Varanasi'
   );
   assert.ok(csv.includes('Dispatch Order List'));
+});
+
+test('dispatchStatus defaults to Pending, detects mixed status per dealer, filters orders, and exports to CSV', () => {
+  assert.equal(normalizeDispatchStatus(undefined), 'Pending');
+  assert.equal(normalizeDispatchStatus('InvalidStatus'), 'Pending');
+  assert.equal(normalizeDispatchStatus('Packed'), 'Packed');
+
+  const statusVisits: Visit[] = visits.map((v) => {
+    if (v.id === 'v_1') return { ...v, dispatchStatus: 'Packed' };
+    if (v.id === 'v_2') return { ...v, dispatchStatus: 'Dispatched' };
+    return v;
+  });
+
+  const allReport = buildDateOrdersReport({
+    date: '2026-12-20',
+    isAdmin: true,
+    currentUserId: 'admin_1',
+    allowedUserIds: [],
+    visits: statusVisits,
+    dealers,
+    routes,
+    hqs,
+    users,
+    products,
+  });
+
+  assert.equal(allReport.dispatchStatusCounts.Pending, 1); // v_outside
+  assert.equal(allReport.dispatchStatusCounts.Packed, 1); // v_1
+  assert.equal(allReport.dispatchStatusCounts.Dispatched, 1); // v_2
+  assert.equal(allReport.dispatchStatusCounts.Delivered, 0);
+
+  const dlr1 = allReport.dealerCopies.find((c) => c.dealerId === 'dlr_1');
+  assert.ok(dlr1);
+  assert.equal(dlr1.hasMixedDispatchStatus, true);
+  assert.deepEqual(dlr1.dispatchStatuses.sort(), ['Dispatched', 'Packed']);
+
+  const packedOnly = buildDateOrdersReport({
+    date: '2026-12-20',
+    isAdmin: true,
+    currentUserId: 'admin_1',
+    allowedUserIds: [],
+    dispatchStatus: 'Packed',
+    visits: statusVisits,
+    dealers,
+    routes,
+    hqs,
+    users,
+    products,
+  });
+  assert.equal(packedOnly.orders.length, 1);
+  assert.equal(packedOnly.orders[0].visitId, 'v_1');
+  assert.equal(packedOnly.dealerCopies[0].hasMixedDispatchStatus, false);
+  assert.equal(packedOnly.dealerCopies[0].dispatchStatus, 'Packed');
+  // Counts remain unfiltered so dropdown options stay accurate
+  assert.equal(packedOnly.dispatchStatusCounts.Dispatched, 1);
+
+  const csv = formatDateOrdersCsv(
+    packedOnly,
+    'SANGAM PHARMACEUTICALS',
+    'Lanka, Varanasi'
+  );
+  assert.ok(csv.includes('Dispatch Status'));
+  assert.ok(csv.includes('Packed'));
 });
 

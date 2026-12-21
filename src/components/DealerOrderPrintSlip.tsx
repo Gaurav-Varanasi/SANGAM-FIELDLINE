@@ -100,6 +100,14 @@ export function DealerOrderPrintSlip({
               {copy.purposes.join(', ')}
               {copy.orderCount > 1 ? ` · ${copy.orderCount} orders merged` : ''}
             </p>
+            <p className="text-slate-900 truncate">
+              <span className="text-slate-500">Dispatch Status:</span>{' '}
+              <span className="font-semibold">
+                {copy.hasMixedDispatchStatus
+                  ? `Mixed (${copy.dispatchStatuses.join(', ')})`
+                  : copy.dispatchStatus}
+              </span>
+            </p>
           </div>
         </div>
 

@@ -50,6 +50,7 @@ import {
   LocationCaptureSource,
   MonthlyArchiveConfig,
   NavSection,
+  OrderDispatchStatus,
   Product,
   ProductCategory,
   ProductFormInput,
@@ -124,6 +125,7 @@ import {
   normalizeUserRole,
   resolveDealerOwnerForRoute,
 } from './utils/roleHierarchy';
+import { normalizeDispatchStatus } from './utils/ordersTab';
 
 function mapDealerDoc(id: string, data: Record<string, unknown>): Dealer {
   const rawLat = typeof data.latitude === 'number' ? data.latitude : null;
@@ -1119,6 +1121,7 @@ export default function App() {
         typeof data.dispatchDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.dispatchDate)
           ? data.dispatchDate
           : '',
+      dispatchStatus: normalizeDispatchStatus(data.dispatchStatus),
       notes: String(data.notes ?? ''),
       outcome: String(data.outcome ?? ''),
       ownerId: String(data.ownerId ?? ''),
@@ -6027,6 +6030,59 @@ export default function App() {
     }
   };
 
+  const handleUpdateOrderDispatchStatus = async (
+    visitIds: string[],
+    nextStatus: OrderDispatchStatus
+  ) => {
+    if (!authUser || !profile || visitIds.length === 0) return;
+    const uniqueIds = Array.from(new Set(visitIds.filter(Boolean)));
+    const targets = uniqueIds
+      .map((id) => visits.find((v) => v.id === id))
+      .filter((v): v is Visit => {
+        if (!v) return false;
+        if (!isAdmin && v.status === 'Cancelled') return false;
+        const canAccess =
+          isAdmin ||
+          v.ownerId === authUser.uid ||
+          (hasSubordinates && accessibleUidSet.has(v.ownerId));
+        if (!canAccess) return false;
+        return normalizeDispatchStatus(v.dispatchStatus) !== nextStatus;
+      });
+
+    if (targets.length === 0) return;
+
+    const path = targets.length === 1 ? `visits/${targets[0].id}` : 'visits';
+    try {
+      if (targets.length === 1) {
+        await updateDoc(doc(db, 'visits', targets[0].id), {
+          dispatchStatus: nextStatus,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const batch = writeBatch(db);
+        for (const t of targets) {
+          batch.update(doc(db, 'visits', t.id), {
+            dispatchStatus: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+      setToastMessage(
+        targets.length === 1
+          ? `Dispatch status updated to ${nextStatus}.`
+          : `Updated ${targets.length} order${targets.length === 1 ? '' : 's'} to ${nextStatus}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path, {
+        actorRole: profile.role ?? '',
+        isAdmin,
+        targetCount: targets.length,
+        nextDispatchStatus: nextStatus,
+      });
+    }
+  };
+
   const handleDeleteVisit = async (visitId: string) => {
     const path = `visits/${visitId}`;
     const targetVisit = visits.find((v) => v.id === visitId);
@@ -7550,6 +7606,7 @@ export default function App() {
               onSelectVisit={(visit) => setSelectedVisitId(visit.id)}
               onSelectDealer={(dealerId) => setSelectedDealerId(dealerId)}
               onOpenNewVisit={() => openNewVisitModal()}
+              onUpdateDispatchStatus={handleUpdateOrderDispatchStatus}
               onNotify={(msg) => setToastMessage(msg)}
             />
           )}

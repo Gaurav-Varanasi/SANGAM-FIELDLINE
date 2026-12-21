@@ -279,6 +279,14 @@ export function VisitDetailDrawer({
                 </dd>
               </div>
             )}
+            {(visit.orderValue > 0 || orderItems.length > 0 || Boolean(visit.dispatchDate)) && (
+              <div>
+                <dt className="text-slate-500">Dispatch Status</dt>
+                <dd className="mt-1 font-medium text-slate-900">
+                  {visit.dispatchStatus || 'Pending'}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="text-slate-500">Check-in / Out</dt>
               <dd className="mt-1 font-mono text-slate-900 tabular-nums">

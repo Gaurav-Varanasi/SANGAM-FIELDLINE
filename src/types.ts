@@ -205,6 +205,13 @@ export interface VisitOrderItem {
 
 export type OrderDiscountType = 'percent' | 'amount';
 
+export type OrderDispatchStatus =
+  | 'Pending'
+  | 'Packed'
+  | 'Dispatched'
+  | 'Delivered'
+  | 'Hold';
+
 export interface OrderDiscountInput {
   discountType: OrderDiscountType;
   discountPercent: number;
@@ -228,6 +235,7 @@ export interface Visit {
   discountPercent?: number;
   discountAmount?: number;
   dispatchDate?: string; // YYYY-MM-DD or ''
+  dispatchStatus?: OrderDispatchStatus;
   notes: string;
   outcome: string;
   ownerId: string;

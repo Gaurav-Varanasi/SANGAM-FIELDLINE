@@ -1081,7 +1081,7 @@ service cloud.firestore {
         'dealerId', 'routeId', 'hqId', 'date', 'scheduledTime', 'purpose',
         'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
         'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
-        'notes', 'outcome', 'ownerId', 'createdAt', 'updatedAt'
+        'dispatchStatus', 'notes', 'outcome', 'ownerId', 'createdAt', 'updatedAt'
       ]) &&
       data.dealerId is string && data.dealerId.size() >= 1 && data.dealerId.size() <= 128 &&
       data.routeId is string && data.routeId.size() <= 128 &&
@@ -1101,6 +1101,7 @@ service cloud.firestore {
       (!('discountPercent' in data) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
       (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
       (!('dispatchDate' in data) || isOptionalIsoDate(data.dispatchDate)) &&
+      (!('dispatchStatus' in data) || data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold']) &&
       data.notes is string && data.notes.size() <= 2000 &&
       data.outcome is string && data.outcome.size() <= 500 &&
       data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
@@ -1117,14 +1118,21 @@ service cloud.firestore {
         changed.hasOnly([
           'orderValue', 'orderItems',
           'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
-          'updatedAt'
+          'dispatchStatus', 'updatedAt'
         ]) &&
         (!('orderValue' in changed) || (data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 200000000)) &&
         (!('orderItems' in changed) || isValidOrderItemList(data.orderItems)) &&
         (!('discountType' in changed) || data.discountType in ['percent', 'amount']) &&
         (!('discountPercent' in changed) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
         (!('discountAmount' in changed) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
-        (!('dispatchDate' in changed) || isOptionalIsoDate(data.dispatchDate));
+        (!('dispatchDate' in changed) || isOptionalIsoDate(data.dispatchDate)) &&
+        (!('dispatchStatus' in changed) || data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold']);
+    }
+
+    function isValidVisitDispatchStatusUpdate(data, prev) {
+      return data.updatedAt == request.time &&
+        data.diff(prev).affectedKeys().hasOnly(['dispatchStatus', 'updatedAt']) &&
+        data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold'];
     }
 
     function isValidFollowUp(data) {
@@ -1564,6 +1572,16 @@ service cloud.firestore {
         isValidId(visitId) && (
           isAdminOwnershipTransfer() ||
           (
+            isValidVisitDispatchStatusUpdate(incoming(), existing()) &&
+            (
+              isAdmin() ||
+              (
+                existing().status != 'Cancelled' &&
+                (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId))
+              )
+            )
+          ) ||
+          (
             isValidVisitOrderFieldUpdate(incoming(), existing()) &&
             (
               isAdmin() ||
@@ -1602,7 +1620,7 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
                   'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
-                  'outcome', 'notes', 'updatedAt'
+                  'dispatchStatus', 'outcome', 'notes', 'updatedAt'
                 ])
               ) ||
               // Action 3: Cancel Scheduled Visit
@@ -1622,7 +1640,7 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'orderValue', 'orderItems',
                   'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
-                  'updatedAt'
+                  'dispatchStatus', 'updatedAt'
                 ])
               )
             )
@@ -1636,7 +1654,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'orderValue', 'orderItems',
               'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
-              'updatedAt'
+              'dispatchStatus', 'updatedAt'
             ])
           )
         )

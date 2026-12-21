@@ -3,6 +3,7 @@ import autoTable from 'jspdf-autotable';
 import {
   Dealer,
   HQ,
+  OrderDispatchStatus,
   Product,
   Route,
   UserProfile,
@@ -32,6 +33,33 @@ export const A5_LANDSCAPE_MM = {
 
 export type OrderChannelFilter = 'all' | 'field' | 'telephonic';
 export type OrderDateBasis = 'order' | 'dispatch';
+export type OrderDispatchStatusFilter = 'all' | OrderDispatchStatus;
+
+export const ORDER_DISPATCH_STATUSES: readonly OrderDispatchStatus[] = [
+  'Pending',
+  'Packed',
+  'Dispatched',
+  'Delivered',
+  'Hold',
+] as const;
+
+export const DISPATCH_STATUS_STYLES: Record<OrderDispatchStatus, string> = {
+  Pending: 'bg-amber-50 text-amber-800 border-amber-200',
+  Packed: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  Dispatched: 'bg-sky-50 text-sky-800 border-sky-200',
+  Delivered: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  Hold: 'bg-rose-50 text-rose-800 border-rose-200',
+};
+
+export function normalizeDispatchStatus(value: unknown): OrderDispatchStatus {
+  if (
+    typeof value === 'string' &&
+    (ORDER_DISPATCH_STATUSES as readonly string[]).includes(value)
+  ) {
+    return value as OrderDispatchStatus;
+  }
+  return 'Pending';
+}
 
 export interface DateOrderLineItem {
   productId: string;
@@ -52,6 +80,7 @@ export interface DateOrderRow {
   visitId: string;
   date: string;
   dispatchDate: string;
+  dispatchStatus: OrderDispatchStatus;
   time: string;
   purpose: VisitPurpose;
   status: VisitStatus;
@@ -94,6 +123,9 @@ export interface DealerOrderCopy {
   orderDateLabel: string;
   dispatchDates: string[];
   dispatchDateLabel: string;
+  dispatchStatus: OrderDispatchStatus;
+  dispatchStatuses: OrderDispatchStatus[];
+  hasMixedDispatchStatus: boolean;
   dealerCode: string;
   dealerName: string;
   dealerContactName: string;
@@ -142,6 +174,7 @@ export interface DateOrdersReport {
     discountAmount: number;
     netTotal: number;
   };
+  dispatchStatusCounts: Record<OrderDispatchStatus, number>;
 }
 
 interface JsPdfWithAutoTable extends jsPDF {
@@ -264,6 +297,7 @@ export function buildDateOrdersReport(params: {
   routeId?: string;
   hqId?: string;
   channel?: OrderChannelFilter;
+  dispatchStatus?: OrderDispatchStatusFilter;
   search?: string;
   visits: Visit[];
   dealers: Dealer[];
@@ -282,6 +316,7 @@ export function buildDateOrdersReport(params: {
     routeId = 'all',
     hqId = 'all',
     channel = 'all',
+    dispatchStatus = 'all',
     search = '',
     visits,
     dealers,
@@ -318,6 +353,13 @@ export function buildDateOrdersReport(params: {
   const q = search.trim().toLowerCase();
 
   const orders: DateOrderRow[] = [];
+  const dispatchStatusCounts: Record<OrderDispatchStatus, number> = {
+    Pending: 0,
+    Packed: 0,
+    Dispatched: 0,
+    Delivered: 0,
+    Hold: 0,
+  };
 
   for (const visit of visits) {
     if (dateBasis === 'dispatch') {
@@ -395,6 +437,13 @@ export function buildDateOrdersReport(params: {
       if (!hay.includes(q)) continue;
     }
 
+    const resolvedDispatchStatus = normalizeDispatchStatus(visit.dispatchStatus);
+    dispatchStatusCounts[resolvedDispatchStatus] += 1;
+
+    if (dispatchStatus !== 'all' && resolvedDispatchStatus !== dispatchStatus) {
+      continue;
+    }
+
     orders.push({
       visitId: visit.id,
       date: visit.date,
@@ -402,6 +451,7 @@ export function buildDateOrdersReport(params: {
         visit.dispatchDate && isValidDateKey(visit.dispatchDate)
           ? visit.dispatchDate
           : '',
+      dispatchStatus: resolvedDispatchStatus,
       time: visit.checkInTime || visit.scheduledTime || '',
       purpose: visit.purpose,
       status: visit.status,
@@ -528,6 +578,11 @@ export function buildDateOrdersReport(params: {
       .map((d) => formatCompactDateLabel(d))
       .join(', ');
 
+    const dispatchStatusSet = new Set(group.map((g) => g.dispatchStatus));
+    const dispatchStatuses = Array.from(dispatchStatusSet);
+    const hasMixedDispatchStatus = dispatchStatuses.length > 1;
+    const primaryDispatchStatus = dispatchStatuses[0] ?? 'Pending';
+
     dealerCopies.push({
       dealerId,
       slipRef: buildSlipRef(resolvedDate, first.dealerCode, dealerId),
@@ -538,6 +593,9 @@ export function buildDateOrdersReport(params: {
       orderDateLabel,
       dispatchDates,
       dispatchDateLabel,
+      dispatchStatus: primaryDispatchStatus,
+      dispatchStatuses,
+      hasMixedDispatchStatus,
       dealerCode: first.dealerCode,
       dealerName: first.dealerName,
       dealerContactName: first.dealerContactName,
@@ -615,6 +673,7 @@ export function buildDateOrdersReport(params: {
     orders,
     dealerCopies,
     totals,
+    dispatchStatusCounts,
   };
 }
 
@@ -646,6 +705,7 @@ export function formatDateOrdersCsv(
   const headers = [
     'Date',
     'Dispatch Date',
+    'Dispatch Status',
     'Slip Ref',
     'Dealer Code',
     'Dealer Name',
@@ -679,6 +739,7 @@ export function formatDateOrdersCsv(
         [
           order.date,
           order.dispatchDate,
+          order.dispatchStatus,
           slipRef,
           order.dealerCode,
           order.dealerName,
@@ -838,18 +899,21 @@ function renderA5CopyHeader(
   doc.setTextColor(15, 23, 42);
   const routeHqLine = `Route: ${copy.routeName}  |  HQ: ${copy.hqName}`;
   doc.text(doc.splitTextToSize(routeHqLine, rw)[0] ?? routeHqLine, rx, y + 7);
+  const dispatchStatusLabel = copy.hasMixedDispatchStatus
+    ? `Mixed (${copy.dispatchStatuses.join(', ')})`
+    : copy.dispatchStatus;
   if (copy.dateBasis === 'dispatch') {
     doc.setFont('helvetica', 'bold');
-    const ordLine = `Order Date: ${copy.orderDateLabel || copy.dateLabel}`;
+    const ordLine = `Order Date: ${copy.orderDateLabel || copy.dateLabel}  |  ${dispatchStatusLabel}`;
     doc.text(doc.splitTextToSize(ordLine, rw)[0] ?? ordLine, rx, y + 10.2);
     doc.setFont('helvetica', 'normal');
   } else if (copy.dispatchDateLabel) {
     doc.setFont('helvetica', 'bold');
-    const dispLine = `Dispatch Date: ${copy.dispatchDateLabel}`;
+    const dispLine = `Dispatch: ${copy.dispatchDateLabel}  |  ${dispatchStatusLabel}`;
     doc.text(doc.splitTextToSize(dispLine, rw)[0] ?? dispLine, rx, y + 10.2);
     doc.setFont('helvetica', 'normal');
   } else {
-    const hqOnly = `Order Date: ${copy.dateLabel}`;
+    const hqOnly = `Order Date: ${copy.dateLabel}  |  ${dispatchStatusLabel}`;
     doc.text(doc.splitTextToSize(hqOnly, rw)[0] ?? hqOnly, rx, y + 10.2);
   }
   const repLine = `By: ${copy.salespersonNames.join(', ')} | ${copy.purposes.join(', ')}`;

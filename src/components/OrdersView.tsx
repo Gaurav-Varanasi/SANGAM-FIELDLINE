@@ -12,7 +12,15 @@ import {
   ShoppingBag,
   X,
 } from 'lucide-react';
-import { Dealer, HQ, Product, Route, UserProfile, Visit } from '../types';
+import {
+  Dealer,
+  HQ,
+  OrderDispatchStatus,
+  Product,
+  Route,
+  UserProfile,
+  Visit,
+} from '../types';
 import { COMPANY_PROFILE } from '../data/companyProfile';
 import { formatCurrencyExact, formatTime12h } from '../utils/visitLogic';
 import { formatRoleBadge } from '../utils/roleHierarchy';
@@ -21,9 +29,12 @@ import {
   shiftIsoDate,
 } from '../utils/monthlySummary';
 import {
+  DISPATCH_STATUS_STYLES,
   DealerOrderCopy,
+  ORDER_DISPATCH_STATUSES,
   OrderChannelFilter,
   OrderDateBasis,
+  OrderDispatchStatusFilter,
   buildDateOrdersReport,
   downloadDateOrdersCsv,
   downloadDealerOrderCopiesA5Pdf,
@@ -46,6 +57,10 @@ interface OrdersViewProps {
   onSelectVisit: (visit: Visit) => void;
   onSelectDealer?: (dealerId: string) => void;
   onOpenNewVisit?: () => void;
+  onUpdateDispatchStatus?: (
+    visitIds: string[],
+    nextStatus: OrderDispatchStatus
+  ) => Promise<void> | void;
   onNotify?: (message: string) => void;
 }
 
@@ -66,17 +81,23 @@ export function OrdersView({
   onSelectVisit,
   onSelectDealer,
   onOpenNewVisit,
+  onUpdateDispatchStatus,
   onNotify,
 }: OrdersViewProps) {
   const [dateBasis, setDateBasis] = useState<OrderDateBasis>('order');
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
   const [channel, setChannel] = useState<OrderChannelFilter>('all');
+  const [dispatchStatusFilter, setDispatchStatusFilter] =
+    useState<OrderDispatchStatusFilter>('all');
   const [salespersonId, setSalespersonId] = useState<string>('all');
   const [routeId, setRouteId] = useState<string>('all');
   const [hqId, setHqId] = useState<string>('all');
   const [search, setSearch] = useState<string>('');
   const [activeSubTab, setActiveSubTab] = useState<OrdersSubTab>('dealers');
   const [selectedDealerIds, setSelectedDealerIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [updatingVisitIds, setUpdatingVisitIds] = useState<Set<string>>(
     () => new Set()
   );
 
@@ -114,6 +135,7 @@ export function OrdersView({
         routeId,
         hqId: isAdmin ? hqId : 'all',
         channel,
+        dispatchStatus: dispatchStatusFilter,
         search,
         visits,
         dealers,
@@ -133,6 +155,7 @@ export function OrdersView({
       routeId,
       hqId,
       channel,
+      dispatchStatusFilter,
       search,
       visits,
       dealers,
@@ -147,7 +170,16 @@ export function OrdersView({
   // Clear stale selections when date/filters change
   useEffect(() => {
     setSelectedDealerIds(new Set());
-  }, [dateBasis, selectedDate, channel, salespersonId, routeId, hqId, search]);
+  }, [
+    dateBasis,
+    selectedDate,
+    channel,
+    dispatchStatusFilter,
+    salespersonId,
+    routeId,
+    hqId,
+    search,
+  ]);
 
   // Execute window.print() once the A5 portal DOM has committed
   useEffect(() => {
@@ -210,10 +242,41 @@ export function OrdersView({
 
   const hasActiveFilters =
     channel !== 'all' ||
+    dispatchStatusFilter !== 'all' ||
     salespersonId !== 'all' ||
     routeId !== 'all' ||
     hqId !== 'all' ||
     search.trim() !== '';
+
+  const totalUnfilteredDispatchCount = useMemo(
+    () =>
+      Object.values(report.dispatchStatusCounts).reduce(
+        (sum, count) => sum + count,
+        0
+      ),
+    [report.dispatchStatusCounts]
+  );
+
+  const handleChangeDispatchStatus = async (
+    visitIds: string[],
+    nextStatus: OrderDispatchStatus
+  ) => {
+    if (!onUpdateDispatchStatus || visitIds.length === 0) return;
+    setUpdatingVisitIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visitIds) next.add(id);
+      return next;
+    });
+    try {
+      await onUpdateDispatchStatus(visitIds, nextStatus);
+    } finally {
+      setUpdatingVisitIds((prev) => {
+        const next = new Set(prev);
+        for (const id of visitIds) next.delete(id);
+        return next;
+      });
+    }
+  };
 
   const handleToggleDealer = (dealerId: string) => {
     setSelectedDealerIds((prev) => {
@@ -237,6 +300,7 @@ export function OrdersView({
 
   const handleResetFilters = () => {
     setChannel('all');
+    setDispatchStatusFilter('all');
     setSalespersonId('all');
     setRouteId('all');
     setHqId('all');
@@ -493,6 +557,39 @@ export function OrdersView({
             </div>
           </div>
 
+          <div className="min-w-[170px] max-w-[210px]">
+            <label
+              htmlFor="orders-dispatch-status-filter"
+              className="block text-[11px] font-medium text-slate-500 mb-1"
+            >
+              Dispatch Status
+            </label>
+            <select
+              id="orders-dispatch-status-filter"
+              data-testid="orders-dispatch-status-filter"
+              value={dispatchStatusFilter}
+              onChange={(e) =>
+                setDispatchStatusFilter(e.target.value as OrderDispatchStatusFilter)
+              }
+              className="w-full px-3 py-2 text-xs text-slate-900 bg-white border border-slate-200 rounded-lg focus:border-slate-500 focus:outline-none"
+            >
+              <option value="all">
+                All Statuses
+                {totalUnfilteredDispatchCount > 0
+                  ? ` (${totalUnfilteredDispatchCount})`
+                  : ''}
+              </option>
+              {ORDER_DISPATCH_STATUSES.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                  {report.dispatchStatusCounts[st] > 0
+                    ? ` (${report.dispatchStatusCounts[st]})`
+                    : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
           {canFilterTeam && (
             <div className="min-w-[180px] flex-1 max-w-[230px]">
               <label
@@ -740,14 +837,40 @@ export function OrdersView({
                   </span>
                 </label>
                 {selectedDealerIds.size > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => openPreview(selectedCopiesList, 0)}
-                    className="inline-flex items-center gap-1 font-medium text-slate-900 hover:underline underline-offset-2"
-                  >
-                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Preview Selected ({selectedCopiesList.length})</span>
-                  </button>
+                  <>
+                    {onUpdateDispatchStatus && (
+                      <select
+                        aria-label="Set dispatch status for selected dealers"
+                        data-testid="orders-batch-dispatch-status"
+                        defaultValue=""
+                        onChange={(e) => {
+                          const val = e.target.value as OrderDispatchStatus | '';
+                          if (!val) return;
+                          const allVisitIds = selectedCopiesList.flatMap(
+                            (c) => c.visitIds
+                          );
+                          void handleChangeDispatchStatus(allVisitIds, val);
+                          e.target.value = '';
+                        }}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md focus:border-slate-500 focus:outline-none"
+                      >
+                        <option value="">Set status ({selectedCopiesList.length})...</option>
+                        {ORDER_DISPATCH_STATUSES.map((st) => (
+                          <option key={st} value={st}>
+                            Mark {st}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openPreview(selectedCopiesList, 0)}
+                      className="inline-flex items-center gap-1 font-medium text-slate-900 hover:underline underline-offset-2"
+                    >
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Preview Selected ({selectedCopiesList.length})</span>
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -765,6 +888,7 @@ export function OrdersView({
                       </th>
                       <th className="py-3 px-3 font-medium">Dealer &amp; Ref</th>
                       <th className="py-3 px-3 font-medium">Route · HQ · Rep</th>
+                      <th className="py-3 px-3 font-medium">Dispatch Status</th>
                       <th className="py-3 px-3 font-medium text-right">Orders / Items</th>
                       <th className="py-3 px-3 font-medium text-right">Units</th>
                       <th className="py-3 px-3 font-medium text-right">Net Payable</th>
@@ -776,6 +900,9 @@ export function OrdersView({
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {report.dealerCopies.map((copy) => {
                       const isChecked = selectedDealerIds.has(copy.dealerId);
+                      const isUpdating = copy.visitIds.some((id) =>
+                        updatingVisitIds.has(id)
+                      );
                       return (
                         <tr
                           key={copy.dealerId}
@@ -827,6 +954,58 @@ export function OrdersView({
                                     Dispatch: {copy.dispatchDateLabel}
                                   </p>
                                 )}
+                          </td>
+                          <td className="py-3 px-3 align-middle whitespace-nowrap">
+                            {onUpdateDispatchStatus ? (
+                              <select
+                                aria-label={`Dispatch status for ${copy.dealerName}`}
+                                data-testid={`dealer-dispatch-status-${copy.dealerId}`}
+                                value={
+                                  copy.hasMixedDispatchStatus
+                                    ? 'MIXED'
+                                    : copy.dispatchStatus
+                                }
+                                disabled={isUpdating}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  if (next === 'MIXED') return;
+                                  void handleChangeDispatchStatus(
+                                    copy.visitIds,
+                                    next as OrderDispatchStatus
+                                  );
+                                }}
+                                className={`px-2 py-1 text-[11px] font-medium border rounded-md focus:outline-none focus:ring-1 focus:ring-slate-400 disabled:opacity-50 ${
+                                  copy.hasMixedDispatchStatus
+                                    ? 'bg-slate-50 text-slate-700 border-slate-300'
+                                    : DISPATCH_STATUS_STYLES[copy.dispatchStatus]
+                                }`}
+                              >
+                                {copy.hasMixedDispatchStatus && (
+                                  <option value="MIXED">Mixed</option>
+                                )}
+                                {ORDER_DISPATCH_STATUSES.map((st) => (
+                                  <option
+                                    key={st}
+                                    value={st}
+                                    className="bg-white text-slate-900"
+                                  >
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span
+                                className={`inline-flex px-2 py-0.5 text-[11px] font-medium border rounded-md ${
+                                  copy.hasMixedDispatchStatus
+                                    ? 'bg-slate-50 text-slate-700 border-slate-300'
+                                    : DISPATCH_STATUS_STYLES[copy.dispatchStatus]
+                                }`}
+                              >
+                                {copy.hasMixedDispatchStatus
+                                  ? 'Mixed'
+                                  : copy.dispatchStatus}
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 align-middle text-right font-mono tabular-nums whitespace-nowrap text-slate-700">
                             {copy.orderCount} order{copy.orderCount === 1 ? '' : 's'}
@@ -903,6 +1082,7 @@ export function OrdersView({
                       <th className="py-3 px-3 font-medium">Dealer</th>
                       <th className="py-3 px-3 font-medium">Type &amp; Status</th>
                       <th className="py-3 px-3 font-medium">Salesperson · Route</th>
+                      <th className="py-3 px-3 font-medium">Dispatch Status</th>
                       <th className="py-3 px-3 font-medium text-right">Items / Qty</th>
                       <th className="py-3 px-3 font-medium text-right">Net Total</th>
                       <th className="py-3 pl-3 pr-4 font-medium text-right">Action</th>
@@ -914,6 +1094,7 @@ export function OrdersView({
                       const dealerCopy = report.dealerCopies.find(
                         (c) => c.dealerId === order.dealerId
                       );
+                      const isUpdating = updatingVisitIds.has(order.visitId);
                       return (
                         <tr
                           key={order.visitId}
@@ -952,6 +1133,39 @@ export function OrdersView({
                                   ? ` · Dispatch ${formatCompactDateLabel(order.dispatchDate)}`
                                   : ''}
                             </p>
+                          </td>
+                          <td className="py-3 px-3 align-middle whitespace-nowrap">
+                            {onUpdateDispatchStatus ? (
+                              <select
+                                aria-label={`Dispatch status for ${order.dealerName}`}
+                                data-testid={`order-dispatch-status-${order.visitId}`}
+                                value={order.dispatchStatus}
+                                disabled={isUpdating}
+                                onChange={(e) =>
+                                  void handleChangeDispatchStatus(
+                                    [order.visitId],
+                                    e.target.value as OrderDispatchStatus
+                                  )
+                                }
+                                className={`px-2 py-1 text-[11px] font-medium border rounded-md focus:outline-none focus:ring-1 focus:ring-slate-400 disabled:opacity-50 ${DISPATCH_STATUS_STYLES[order.dispatchStatus]}`}
+                              >
+                                {ORDER_DISPATCH_STATUSES.map((st) => (
+                                  <option
+                                    key={st}
+                                    value={st}
+                                    className="bg-white text-slate-900"
+                                  >
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span
+                                className={`inline-flex px-2 py-0.5 text-[11px] font-medium border rounded-md ${DISPATCH_STATUS_STYLES[order.dispatchStatus]}`}
+                              >
+                                {order.dispatchStatus}
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap text-slate-700">
                             {order.items.length} item
