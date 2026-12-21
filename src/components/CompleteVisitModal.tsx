@@ -39,7 +39,7 @@ interface CompleteVisitModalProps {
     notes: string;
     followUpTitle?: string;
     followUpDueDate?: string;
-  }) => void;
+  }) => void | Promise<void>;
 }
 
 export function CompleteVisitModal({
@@ -64,6 +64,7 @@ export function CompleteVisitModal({
   const [followUpTitle, setFollowUpTitle] = useState('');
   const [followUpDueDate, setFollowUpDueDate] = useState(todayIso);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const defaultDispatchInfo = useMemo(
     () =>
@@ -104,6 +105,7 @@ export function CompleteVisitModal({
       setFollowUpTitle('');
       setFollowUpDueDate(todayIso);
       setError('');
+      setSubmitting(false);
     }
   }, [visit, todayIso]);
 
@@ -126,8 +128,9 @@ export function CompleteVisitModal({
 
   if (!visit) return null;
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const numericOrder = hasOrderItems
       ? autoOrderTotal
       : orderValue.trim() === ''
@@ -147,21 +150,26 @@ export function CompleteVisitModal({
       return;
     }
 
-    onConfirm({
-      visitId: visit.id,
-      orderValue: numericOrder,
-      orderItems,
-      discountType: hasOrderItems ? orderSummary.discountType : 'percent',
-      discountPercent: hasOrderItems ? orderSummary.discountPercent : 0,
-      discountAmount: hasOrderItems ? orderSummary.discountAmount : 0,
-      dispatchDate:
-        numericOrder > 0 ? trimmedDispatch || defaultDispatchInfo.date : '',
-      newlyMappedProductIds,
-      outcome: outcome.trim(),
-      notes: notes.trim(),
-      followUpTitle: followUpTitle.trim() || undefined,
-      followUpDueDate: followUpTitle.trim() ? followUpDueDate : undefined,
-    });
+    setSubmitting(true);
+    try {
+      await onConfirm({
+        visitId: visit.id,
+        orderValue: numericOrder,
+        orderItems,
+        discountType: hasOrderItems ? orderSummary.discountType : 'percent',
+        discountPercent: hasOrderItems ? orderSummary.discountPercent : 0,
+        discountAmount: hasOrderItems ? orderSummary.discountAmount : 0,
+        dispatchDate:
+          numericOrder > 0 ? trimmedDispatch || defaultDispatchInfo.date : '',
+        newlyMappedProductIds,
+        outcome: outcome.trim(),
+        notes: notes.trim(),
+        followUpTitle: followUpTitle.trim() || undefined,
+        followUpDueDate: followUpTitle.trim() ? followUpDueDate : undefined,
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -383,16 +391,18 @@ export function CompleteVisitModal({
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg"
+              className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-lg disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors"
+              disabled={submitting}
+              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              Check Out &amp; Complete
+              {submitting ? 'Completing…' : 'Check Out & Complete'}
             </button>
           </div>
         </form>

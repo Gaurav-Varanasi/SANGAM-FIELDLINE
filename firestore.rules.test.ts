@@ -469,6 +469,27 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
       visitsBlock.includes("existing().status != 'Cancelled'"),
     'Visits rules must validate dispatchStatus enum and allow owner/supervisor/admin updates on non-cancelled orders'
   );
+
+  // 41. Legacy-safe changed-field visit completion validator & subordinate-first read ordering on complete-visit batches
+  const fieldUpdateDealerFn = rules.slice(
+    rules.indexOf('function canFieldUserUpdateDealer(data, prev, selfDoc)'),
+    rules.indexOf('function canFieldUserUpdateDealerOnRoute(data, prev, selfDoc)')
+  );
+  const fieldCreateFollowUpFn = rules.slice(
+    rules.indexOf('function canFieldUserCreateFollowUpOnDealer(data, dlr, selfDoc)'),
+    rules.indexOf('function canFieldUserCreateFollowUp(data, selfDoc)')
+  );
+  assert.ok(
+    rules.includes('function isValidVisitCompleteFieldUpdate(data, prev)') &&
+      visitsBlock.includes('isValidVisitCompleteFieldUpdate(incoming(), existing())') &&
+      fieldUpdateDealerFn.indexOf("('ownerId' in prev && prev.ownerId != request.auth.uid && isSubordinateUid(prev.ownerId))") > -1 &&
+      fieldUpdateDealerFn.indexOf("('ownerId' in prev && prev.ownerId != request.auth.uid && isSubordinateUid(prev.ownerId))") <
+        fieldUpdateDealerFn.indexOf("('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId))") &&
+      fieldCreateFollowUpFn.indexOf("('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId))") > -1 &&
+      fieldCreateFollowUpFn.indexOf("('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId))") <
+        fieldCreateFollowUpFn.indexOf("('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, ''))"),
+    'Visit completion must validate changed fields via isValidVisitCompleteFieldUpdate and check direct subordinate ownership before route lookups'
+  );
 });
 
 

@@ -5732,13 +5732,36 @@ export default function App() {
     if (!authUser) return;
     const targetVisit = visits.find((v) => v.id === payload.visitId);
     if (!targetVisit) return;
+    if (
+      !isAdmin &&
+      targetVisit.status !== 'Scheduled' &&
+      targetVisit.status !== 'In Progress'
+    ) {
+      setCompletingVisitId(null);
+      setToastMessage(
+        targetVisit.status === 'Completed'
+          ? 'This visit is already marked as completed.'
+          : 'Cancelled visits cannot be completed.'
+      );
+      return;
+    }
     const dealer = dealersById.get(targetVisit.dealerId);
 
     const nowTime = getCurrentTimeHHMM();
+    const rawCheckIn = (targetVisit.checkInTime ?? '').trim();
+    const rawScheduled = (targetVisit.scheduledTime ?? '').trim();
+    const safeCheckInTime = /^\d{2}:\d{2}$/.test(rawCheckIn)
+      ? rawCheckIn
+      : /^\d{2}:\d{2}$/.test(rawScheduled)
+        ? rawScheduled
+        : nowTime;
     const cleanOrderItems = sanitizeVisitOrderItems(payload.orderItems ?? []);
+    const safeRawOrderValue = Number.isFinite(payload.orderValue)
+      ? Math.max(0, Math.min(200_000_000, Math.round(payload.orderValue * 100) / 100))
+      : 0;
     const orderSummary = calculateOrderSummary(
       cleanOrderItems,
-      payload.orderValue,
+      safeRawOrderValue,
       cleanOrderItems.length > 0
         ? {
             discountType: payload.discountType ?? 'percent',
@@ -5750,7 +5773,7 @@ export default function App() {
     const finalOrderValue =
       cleanOrderItems.length > 0
         ? orderSummary.grandTotal
-        : payload.orderValue;
+        : safeRawOrderValue;
     const hasOrderPayload = cleanOrderItems.length > 0 || finalOrderValue > 0;
     const rawDispatchDate = (payload.dispatchDate ?? targetVisit.dispatchDate ?? '').trim();
     const safeDispatchDate = hasOrderPayload
@@ -5773,12 +5796,25 @@ export default function App() {
       ? Math.max(0, mergedDealerProductIds.length - currentDealerProductIds.length)
       : 0;
 
+    const shouldUpdateDealerProducts = Boolean(
+      dealer &&
+        mappedNewCount > 0 &&
+        (isAdmin ||
+          dealer.ownerId === authUser.uid ||
+          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
+    );
+    const trimmedFollowUpTitle = (payload.followUpTitle ?? '').trim();
+    const trimmedFollowUpDueDate = (payload.followUpDueDate ?? '').trim();
+    const shouldCreateFollowUp = Boolean(
+      trimmedFollowUpTitle && /^\d{4}-\d{2}-\d{2}$/.test(trimmedFollowUpDueDate)
+    );
+
     const path = `visits/${payload.visitId}`;
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'visits', payload.visitId), {
         status: 'Completed',
-        checkInTime: targetVisit.checkInTime || targetVisit.scheduledTime,
+        checkInTime: safeCheckInTime,
         checkOutTime: nowTime,
         orderValue: finalOrderValue,
         orderItems: cleanOrderItems,
@@ -5791,26 +5827,20 @@ export default function App() {
         updatedAt: serverTimestamp(),
       });
 
-      if (
-        dealer &&
-        mappedNewCount > 0 &&
-        (isAdmin ||
-          dealer.ownerId === authUser.uid ||
-          (hasSubordinates && accessibleUidSet.has(dealer.ownerId)))
-      ) {
+      if (shouldUpdateDealerProducts && dealer) {
         batch.update(doc(db, 'dealers', dealer.id), {
           productIds: mergedDealerProductIds,
           updatedAt: serverTimestamp(),
         });
       }
 
-      if (payload.followUpTitle && payload.followUpDueDate) {
+      if (shouldCreateFollowUp) {
         const fuId = makeDocId('fu');
         batch.set(doc(db, 'followUps', fuId), {
           dealerId: targetVisit.dealerId,
           visitId: targetVisit.id,
-          title: sanitizeText(payload.followUpTitle, FIELD_LIMITS.followUpTitle),
-          dueDate: payload.followUpDueDate,
+          title: sanitizeText(trimmedFollowUpTitle, FIELD_LIMITS.followUpTitle),
+          dueDate: trimmedFollowUpDueDate,
           priority: 'Normal',
           completed: false,
           completedDate: '',
@@ -5858,7 +5888,24 @@ export default function App() {
             : 'Visit marked as completed.'
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
+      handleFirestoreError(err, OperationType.UPDATE, path, {
+        actorRole: profile?.role ?? '',
+        isAdmin,
+        visitOwnerId: targetVisit.ownerId,
+        visitStatus: targetVisit.status,
+        visitPurpose: targetVisit.purpose,
+        dealerId: targetVisit.dealerId,
+        dealerOwnerId: dealer?.ownerId ?? '',
+        dealerRouteId: dealer?.routeId ?? '',
+        includedDealerUpdate: shouldUpdateDealerProducts,
+        includedFollowUpCreate: shouldCreateFollowUp,
+        mappedNewCount,
+        orderItemsCount: cleanOrderItems.length,
+        orderValue: finalOrderValue,
+        dispatchDate: safeDispatchDate,
+        checkInTime: safeCheckInTime,
+        checkOutTime: nowTime,
+      });
     }
   };
 
@@ -7809,7 +7856,7 @@ export default function App() {
         products={products}
         todayIso={todayIso}
         onClose={() => setCompletingVisitId(null)}
-        onConfirm={(payload) => void handleCompleteVisit(payload)}
+        onConfirm={(payload) => handleCompleteVisit(payload)}
       />
 
       <DealerModal

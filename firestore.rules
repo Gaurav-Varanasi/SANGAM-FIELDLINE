@@ -395,8 +395,8 @@ service cloud.firestore {
                 selfDoc.assignedRouteIds is list &&
                 prev.routeId in selfDoc.assignedRouteIds
               ) ||
-              ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId)) ||
-              ('ownerId' in prev && prev.ownerId != request.auth.uid && isSubordinateUid(prev.ownerId))
+              ('ownerId' in prev && prev.ownerId != request.auth.uid && isSubordinateUid(prev.ownerId)) ||
+              ('routeId' in prev && prev.routeId != '' && isAccessibleRouteId(prev.routeId))
             )
           : (
               (!('routeId' in data) || data.routeId == '')
@@ -646,8 +646,8 @@ service cloud.firestore {
                 selfDoc.assignedRouteIds is list &&
                 dlr.routeId in selfDoc.assignedRouteIds
               ) ||
-              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, '')) ||
-              ('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId))
+              ('ownerId' in dlr && dlr.ownerId != request.auth.uid && isSubordinateUid(dlr.ownerId)) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, ''))
             )
           ) ||
           (
@@ -663,13 +663,13 @@ service cloud.firestore {
                 selfDoc.assignedRouteIds is list &&
                 dlr.routeId in selfDoc.assignedRouteIds
               ) ||
-              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, data.ownerId)) ||
               (
                 'ownerId' in dlr &&
                 dlr.ownerId != data.ownerId &&
                 dlr.ownerId != request.auth.uid &&
                 isSubordinateUid(dlr.ownerId)
-              )
+              ) ||
+              ('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, data.ownerId))
             )
           )
         );
@@ -1135,6 +1135,31 @@ service cloud.firestore {
         data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold'];
     }
 
+    function isValidVisitCompleteFieldUpdate(data, prev) {
+      let changed = data.diff(prev).affectedKeys();
+      return data.updatedAt == request.time &&
+        !('createdAt' in changed) &&
+        !('dealerId' in changed) &&
+        !('ownerId' in changed) &&
+        data.status == 'Completed' &&
+        changed.hasOnly([
+          'status', 'checkInTime', 'checkOutTime', 'orderValue', 'orderItems',
+          'discountType', 'discountPercent', 'discountAmount', 'dispatchDate',
+          'dispatchStatus', 'outcome', 'notes', 'updatedAt'
+        ]) &&
+        (!('checkInTime' in changed) || isOptionalTimeHHMM(data.checkInTime)) &&
+        (!('checkOutTime' in changed) || isOptionalTimeHHMM(data.checkOutTime)) &&
+        (!('orderValue' in changed) || (data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 200000000)) &&
+        (!('orderItems' in changed) || isValidOrderItemList(data.orderItems)) &&
+        (!('discountType' in changed) || data.discountType in ['percent', 'amount']) &&
+        (!('discountPercent' in changed) || (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)) &&
+        (!('discountAmount' in changed) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 200000000)) &&
+        (!('dispatchDate' in changed) || isOptionalIsoDate(data.dispatchDate)) &&
+        (!('dispatchStatus' in changed) || data.dispatchStatus in ['Pending', 'Packed', 'Dispatched', 'Delivered', 'Hold']) &&
+        (!('outcome' in changed) || (data.outcome is string && data.outcome.size() <= 500)) &&
+        (!('notes' in changed) || (data.notes is string && data.notes.size() <= 2000));
+    }
+
     function isValidFollowUp(data) {
       return data.keys().hasAll([
         'dealerId', 'visitId', 'title', 'dueDate', 'priority',
@@ -1578,6 +1603,16 @@ service cloud.firestore {
               (
                 existing().status != 'Cancelled' &&
                 (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId))
+              )
+            )
+          ) ||
+          (
+            isValidVisitCompleteFieldUpdate(incoming(), existing()) &&
+            (
+              isAdmin() ||
+              (
+                (existing().ownerId == request.auth.uid || isSubordinateUid(existing().ownerId)) &&
+                existing().status in ['Scheduled', 'In Progress']
               )
             )
           ) ||
