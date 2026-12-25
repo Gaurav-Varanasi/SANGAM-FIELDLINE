@@ -396,3 +396,32 @@ export interface AdminAuditLog {
   occurredAtIso: string;
 }
 
+export type OrderNotificationEventType = 'order_booked' | 'order_assigned';
+
+export type OrderNotificationSource = 'field' | 'telephonic' | 'completed';
+
+export interface OrderNotification {
+  id: string;
+  recipientUid: string;
+  eventType: OrderNotificationEventType;
+  orderSource: OrderNotificationSource;
+  visitId: string;
+  dealerId: string;
+  dealerName: string;
+  dealerCode: string;
+  routeName: string;
+  orderDate: string; // YYYY-MM-DD
+  dispatchDate: string; // YYYY-MM-DD or ''
+  orderValue: number;
+  itemCount: number;
+  ownerUid: string;
+  ownerName: string;
+  actorUid: string;
+  actorName: string;
+  title: string;
+  message: string;
+  read: boolean;
+  readAtIso: string;
+  createdAtIso: string;
+  createdAtMs: number;
+}

@@ -490,6 +490,22 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
         fieldCreateFollowUpFn.indexOf("('routeId' in dlr && dlr.routeId != '' && isRouteAccessibleForTarget(dlr.routeId, ''))"),
     'Visit completion must validate changed fields via isValidVisitCompleteFieldUpdate and check direct subordinate ownership before route lookups'
   );
+
+  // 42. Real-time order notifications are strictly validated, scoped to recipients/admins, and only allow read-status updates
+  const notificationsBlock = rules.slice(
+    rules.indexOf('match /notifications/{notificationId}')
+  );
+  assert.ok(
+    rules.includes('function isValidOrderNotification(data)') &&
+      rules.includes('function isSupervisorRecipientOfSelf(recipientUid)') &&
+      rules.includes('function canCreateOrderNotification(data)') &&
+      notificationsBlock.includes('resource.data.recipientUid == request.auth.uid ||') &&
+      notificationsBlock.includes('isValidOrderNotification(incoming())') &&
+      notificationsBlock.includes('incoming().read == false') &&
+      notificationsBlock.includes("affectedKeys().hasOnly(['read', 'readAtIso', 'updatedAt'])") &&
+      rules.includes('data.actorUid == request.auth.uid'),
+    'Notifications collection must validate schema, bind actorUid to caller, scope reads to recipient/admin, and restrict updates to read state'
+  );
 });
 
 

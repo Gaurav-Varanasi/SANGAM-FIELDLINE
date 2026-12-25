@@ -1235,6 +1235,66 @@ service cloud.firestore {
       data.createdAt is timestamp;
     }
 
+    function isValidOrderNotification(data) {
+      return data.keys().hasAll([
+        'recipientUid', 'eventType', 'orderSource', 'visitId', 'dealerId',
+        'dealerName', 'dealerCode', 'routeName', 'orderDate', 'dispatchDate',
+        'orderValue', 'itemCount', 'ownerUid', 'ownerName', 'actorUid',
+        'actorName', 'title', 'message', 'read', 'readAtIso',
+        'createdAtIso', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'recipientUid', 'eventType', 'orderSource', 'visitId', 'dealerId',
+        'dealerName', 'dealerCode', 'routeName', 'orderDate', 'dispatchDate',
+        'orderValue', 'itemCount', 'ownerUid', 'ownerName', 'actorUid',
+        'actorName', 'title', 'message', 'read', 'readAtIso',
+        'createdAtIso', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.recipientUid) &&
+      data.eventType in ['order_booked', 'order_assigned'] &&
+      data.orderSource in ['field', 'telephonic', 'completed'] &&
+      isValidId(data.visitId) &&
+      isValidId(data.dealerId) &&
+      data.dealerName is string && data.dealerName.size() >= 1 && data.dealerName.size() <= 120 &&
+      data.dealerCode is string && data.dealerCode.size() <= 32 &&
+      data.routeName is string && data.routeName.size() <= 100 &&
+      isIsoDate(data.orderDate) &&
+      isOptionalIsoDate(data.dispatchDate) &&
+      data.orderValue is number && data.orderValue >= 0 && data.orderValue <= 200000000 &&
+      data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 50 &&
+      isValidId(data.ownerUid) &&
+      data.ownerName is string && data.ownerName.size() <= 100 &&
+      isValidId(data.actorUid) &&
+      data.actorUid == request.auth.uid &&
+      data.actorName is string && data.actorName.size() <= 100 &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+      data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+      data.read is bool &&
+      data.readAtIso is string && data.readAtIso.size() <= 40 &&
+      data.createdAtIso is string && data.createdAtIso.size() <= 40 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isSupervisorRecipientOfSelf(recipientUid) {
+      let selfDoc = getUserDataOrNull(request.auth.uid);
+      return selfDoc != null && (
+        ('managerId' in selfDoc && selfDoc.managerId == recipientUid) ||
+        ('supervisorIds' in selfDoc && selfDoc.supervisorIds is list && recipientUid in selfDoc.supervisorIds)
+      );
+    }
+
+    function canCreateOrderNotification(data) {
+      return isAdmin() ||
+        (data.recipientUid == 'admins' && data.eventType == 'order_booked') ||
+        (
+          data.eventType == 'order_booked' &&
+          isSupervisorRecipientOfSelf(data.recipientUid) &&
+          (data.ownerUid == request.auth.uid || isSubordinateUid(data.ownerUid))
+        ) ||
+        isSubordinateUid(data.recipientUid);
+    }
+
     // --- Collection: /system/{configId} (Read-Only Admin Config — Client Bootstrap Permanently Locked) ---
     match /system/{configId} {
       allow get: if (isPasswordAuth() || isDatabaseVerifiedGoogleAdmin()) && isValidId(configId) && configId == 'authConfig';
@@ -1792,6 +1852,45 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if false;
+    }
+
+    // --- Collection: /notifications/{notificationId} (Order-Booked Notifications) ---
+    match /notifications/{notificationId} {
+      allow get: if isActiveUser() && isValidId(notificationId) && (
+        existing().recipientUid == request.auth.uid ||
+        (existing().recipientUid == 'admins' && isAdmin()) ||
+        isAdmin()
+      );
+      allow list: if isActiveUser() && (
+        resource.data.recipientUid == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow create: if isActiveUser() &&
+        isValidId(notificationId) &&
+        isValidOrderNotification(incoming()) &&
+        incoming().read == false &&
+        incoming().readAtIso == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        canCreateOrderNotification(incoming());
+
+      allow update: if isActiveUser() &&
+        isValidId(notificationId) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAtIso', 'updatedAt']) &&
+        incoming().read is bool &&
+        incoming().readAtIso is string &&
+        incoming().readAtIso.size() <= 40 &&
+        (
+          existing().recipientUid == request.auth.uid ||
+          (existing().recipientUid == 'admins' && isAdmin())
+        );
+
+      allow delete: if isActiveUser() && isValidId(notificationId) && (
+        existing().recipientUid == request.auth.uid ||
+        isAdmin()
+      );
     }
   }
 }

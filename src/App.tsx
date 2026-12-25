@@ -51,6 +51,9 @@ import {
   MonthlyArchiveConfig,
   NavSection,
   OrderDispatchStatus,
+  OrderNotification,
+  OrderNotificationEventType,
+  OrderNotificationSource,
   Product,
   ProductCategory,
   ProductFormInput,
@@ -220,6 +223,15 @@ import {
   OrderConfirmationData,
   calculateOrderSummary,
 } from './utils/orderBilling';
+import {
+  countUnreadNotifications,
+  planOrderNotifications,
+  sortNotificationsNewestFirst,
+} from './utils/orderNotifications';
+import {
+  NotificationsBellButton,
+  NotificationsPanel,
+} from './components/NotificationsPanel';
 import {
   SpreadsheetInfo,
   appendArchiveTabsToSpreadsheet,
@@ -400,6 +412,10 @@ export default function App() {
   const [monthlySummaryModalOpen, setMonthlySummaryModalOpen] = useState(false);
   const [confirmedOrder, setConfirmedOrder] =
     useState<OrderConfirmationData | null>(null);
+  const [notifications, setNotifications] = useState<OrderNotification[]>([]);
+  const [notificationsPanelOpen, setNotificationsPanelOpen] = useState(false);
+  const notificationsInitializedRef = useRef(false);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [selfProfileModalOpen, setSelfProfileModalOpen] = useState(false);
   const backfilledUserKeysRef = useRef<Set<string>>(new Set());
@@ -966,6 +982,9 @@ export default function App() {
         setVisits([]);
         setFollowUps([]);
         setAuditLogs([]);
+        setNotifications([]);
+        notificationsInitializedRef.current = false;
+        seenNotificationIdsRef.current.clear();
       }
       return;
     }
@@ -1400,6 +1419,87 @@ export default function App() {
           setAuditLogs([]);
         };
 
+    notificationsInitializedRef.current = false;
+    seenNotificationIdsRef.current.clear();
+    const notificationsQuery = isAdmin
+      ? query(
+          collection(db, 'notifications'),
+          orderBy('createdAt', 'desc'),
+          limit(60)
+        )
+      : query(
+          collection(db, 'notifications'),
+          where('recipientUid', '==', uid),
+          limit(60)
+        );
+    const unsubNotifications = onSnapshot(
+      notificationsQuery,
+      (snap) => {
+        const mapped: OrderNotification[] = snap.docs.map((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const tsObj = data.createdAt as { toMillis?: () => number } | undefined;
+          const createdAtIso = String(data.createdAtIso ?? '');
+          const createdAtMs =
+            tsObj && typeof tsObj.toMillis === 'function'
+              ? tsObj.toMillis()
+              : createdAtIso
+                ? Date.parse(createdAtIso) || 0
+                : 0;
+          return {
+            id: d.id,
+            recipientUid: String(data.recipientUid ?? ''),
+            eventType: (data.eventType === 'order_assigned'
+              ? 'order_assigned'
+              : 'order_booked') as OrderNotificationEventType,
+            orderSource: (data.orderSource === 'telephonic' ||
+            data.orderSource === 'completed'
+              ? data.orderSource
+              : 'field') as OrderNotificationSource,
+            visitId: String(data.visitId ?? ''),
+            dealerId: String(data.dealerId ?? ''),
+            dealerName: String(data.dealerName ?? 'Dealer'),
+            dealerCode: String(data.dealerCode ?? ''),
+            routeName: String(data.routeName ?? ''),
+            orderDate: String(data.orderDate ?? ''),
+            dispatchDate: String(data.dispatchDate ?? ''),
+            orderValue: Number(data.orderValue ?? 0),
+            itemCount: Number(data.itemCount ?? 0),
+            ownerUid: String(data.ownerUid ?? ''),
+            ownerName: String(data.ownerName ?? ''),
+            actorUid: String(data.actorUid ?? ''),
+            actorName: String(data.actorName ?? ''),
+            title: String(data.title ?? 'Order booked'),
+            message: String(data.message ?? ''),
+            read: Boolean(data.read),
+            readAtIso: String(data.readAtIso ?? ''),
+            createdAtIso,
+            createdAtMs,
+          };
+        });
+        const sorted = sortNotificationsNewestFirst(mapped);
+        if (notificationsInitializedRef.current) {
+          const newlyArrived = sorted.filter(
+            (n) => !n.read && !seenNotificationIdsRef.current.has(n.id)
+          );
+          if (newlyArrived.length > 0) {
+            const top = newlyArrived[0];
+            setToastMessage(
+              newlyArrived.length === 1
+                ? `${top.title} — ${top.dealerName} (${formatCurrencyExact(top.orderValue)})`
+                : `${newlyArrived.length} new order notifications received.`
+            );
+          }
+        } else {
+          notificationsInitializedRef.current = true;
+        }
+        seenNotificationIdsRef.current = new Set(sorted.map((n) => n.id));
+        setNotifications(sorted);
+      },
+      (err) => {
+        console.error('Firestore Error (notifications list):', err);
+      }
+    );
+
     return () => {
       unsubSettings();
       unsubUsers();
@@ -1411,6 +1511,7 @@ export default function App() {
       unsubVisits();
       unsubFollowUps();
       unsubAuditLogs();
+      unsubNotifications();
     };
   }, [
     authReady,
@@ -5175,6 +5276,133 @@ export default function App() {
     }
   };
 
+  const unreadNotificationsCount = useMemo(
+    () => countUnreadNotifications(notifications),
+    [notifications]
+  );
+
+  const emitOrderNotifications = async (params: {
+    owner: Pick<UserProfile, 'uid' | 'displayName' | 'managerId' | 'supervisorIds'>;
+    visitId: string;
+    dealer: Dealer;
+    orderDate: string;
+    dispatchDate: string;
+    orderValue: number;
+    itemCount: number;
+    purpose: Visit['purpose'];
+    source: OrderNotificationSource;
+  }) => {
+    if (!authUser || !profile) return;
+    const planned = planOrderNotifications({
+      actor: profile,
+      owner: params.owner,
+      actorIsAdmin: isAdmin,
+      visitId: params.visitId,
+      dealerId: params.dealer.id,
+      dealerName: params.dealer.name,
+      dealerCode: params.dealer.code,
+      routeName: params.dealer.routeName,
+      orderDate: params.orderDate,
+      dispatchDate: params.dispatchDate,
+      orderValue: params.orderValue,
+      itemCount: params.itemCount,
+      purpose: params.purpose,
+      source: params.source,
+    });
+    if (planned.length === 0) return;
+
+    try {
+      const batch = writeBatch(db);
+      for (const notif of planned) {
+        batch.set(doc(db, 'notifications', notif.id), {
+          recipientUid: notif.recipientUid,
+          eventType: notif.eventType,
+          orderSource: notif.orderSource,
+          visitId: notif.visitId,
+          dealerId: notif.dealerId,
+          dealerName: notif.dealerName,
+          dealerCode: notif.dealerCode,
+          routeName: notif.routeName,
+          orderDate: notif.orderDate,
+          dispatchDate: notif.dispatchDate,
+          orderValue: notif.orderValue,
+          itemCount: notif.itemCount,
+          ownerUid: notif.ownerUid,
+          ownerName: notif.ownerName,
+          actorUid: notif.actorUid,
+          actorName: notif.actorName,
+          title: notif.title,
+          message: notif.message,
+          read: false,
+          readAtIso: '',
+          createdAtIso: notif.createdAtIso,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    } catch (err) {
+      // Never block or revert a saved order if notification fan-out fails
+      console.error('Failed to send order notifications:', err);
+    }
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    if (!authUser) return;
+    try {
+      await updateDoc(doc(db, 'notifications', notificationId), {
+        read: true,
+        readAtIso: new Date().toISOString().slice(0, 40),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.error('Failed to mark notification read:', err);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (!authUser) return;
+    const unread = notifications.filter((n) => !n.read);
+    if (unread.length === 0) return;
+    const nowIso = new Date().toISOString().slice(0, 40);
+    try {
+      const batch = writeBatch(db);
+      for (const n of unread.slice(0, 100)) {
+        batch.update(doc(db, 'notifications', n.id), {
+          read: true,
+          readAtIso: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    } catch (err) {
+      console.error('Failed to mark all notifications read:', err);
+    }
+  };
+
+  const handleDeleteNotification = async (notificationId: string) => {
+    if (!authUser) return;
+    try {
+      await deleteDoc(doc(db, 'notifications', notificationId));
+    } catch (err) {
+      console.error('Failed to dismiss notification:', err);
+    }
+  };
+
+  const handleSelectNotification = async (item: OrderNotification) => {
+    if (!item.read) {
+      void handleMarkNotificationRead(item.id);
+    }
+    setNotificationsPanelOpen(false);
+    const matchedVisit = visits.find((v) => v.id === item.visitId);
+    if (matchedVisit) {
+      setSelectedVisitAutoEditOrder(false);
+      setSelectedVisitId(matchedVisit.id);
+      return;
+    }
+    setActiveSection('orders');
+  };
+
   const handleCreateVisit = async (input: VisitFormInput) => {
     if (!authUser) return;
     const dealer = dealersById.get(input.dealerId);
@@ -5337,6 +5565,23 @@ export default function App() {
           : '';
       const hasOrder = cleanOrderItems.length > 0 || finalOrderValue > 0;
       if (hasOrder) {
+        const orderOwnerProfile = assigneeProfile ?? {
+          uid: ownerUid,
+          displayName: profile?.displayName || 'Salesperson',
+          managerId: ownerUid === profile?.uid ? profile?.managerId : '',
+          supervisorIds: ownerUid === profile?.uid ? profile?.supervisorIds : [],
+        };
+        void emitOrderNotifications({
+          owner: orderOwnerProfile,
+          visitId,
+          dealer,
+          orderDate: safeDate,
+          dispatchDate: safeDispatchDate,
+          orderValue: finalOrderValue,
+          itemCount: cleanOrderItems.length,
+          purpose: input.purpose,
+          source: 'field',
+        });
         setConfirmedOrder({
           visitId,
           dealerId: dealer.id,
@@ -5852,14 +6097,33 @@ export default function App() {
 
       await batch.commit();
       setCompletingVisitId(null);
+      const hadOrderBefore =
+        targetVisit.orderValue > 0 || (targetVisit.orderItems?.length ?? 0) > 0;
       const hasOrder = Boolean(
         dealer && (cleanOrderItems.length > 0 || finalOrderValue > 0)
       );
       if (hasOrder && dealer) {
         const usersPool = isAdmin ? allUsers : accessibleUsers;
-        const ownerProfile = usersPool.find(
-          (u) => u.uid === (targetVisit.ownerId || authUser.uid)
-        );
+        const ownerUid = targetVisit.ownerId || authUser.uid;
+        const ownerProfile = usersPool.find((u) => u.uid === ownerUid);
+        if (!hadOrderBefore) {
+          void emitOrderNotifications({
+            owner: ownerProfile ?? {
+              uid: ownerUid,
+              displayName: profile?.displayName || 'Salesperson',
+              managerId: ownerUid === profile?.uid ? profile?.managerId : '',
+              supervisorIds: ownerUid === profile?.uid ? profile?.supervisorIds : [],
+            },
+            visitId: targetVisit.id,
+            dealer,
+            orderDate: targetVisit.date,
+            dispatchDate: safeDispatchDate,
+            orderValue: finalOrderValue,
+            itemCount: cleanOrderItems.length,
+            purpose: targetVisit.purpose,
+            source: 'completed',
+          });
+        }
         setConfirmedOrder({
           visitId: targetVisit.id,
           dealerId: dealer.id,
@@ -6025,13 +6289,32 @@ export default function App() {
 
       await batch.commit();
       setSelectedVisitAutoEditOrder(false);
+      const hadOrderBefore =
+        visit.orderValue > 0 || (visit.orderItems?.length ?? 0) > 0;
       const hasOrder = Boolean(
         dealer && (cleanOrderItems.length > 0 || finalOrderValue > 0)
       );
       if (hasOrder && dealer) {
-        const ownerProfile = usersPool.find(
-          (u) => u.uid === (visit.ownerId || authUser.uid)
-        );
+        const ownerUid = visit.ownerId || authUser.uid;
+        const ownerProfile = usersPool.find((u) => u.uid === ownerUid);
+        if (!hadOrderBefore) {
+          void emitOrderNotifications({
+            owner: ownerProfile ?? {
+              uid: ownerUid,
+              displayName: profile?.displayName || 'Salesperson',
+              managerId: ownerUid === profile?.uid ? profile?.managerId : '',
+              supervisorIds: ownerUid === profile?.uid ? profile?.supervisorIds : [],
+            },
+            visitId: visit.id,
+            dealer,
+            orderDate: visit.date,
+            dispatchDate: safeDispatchDate,
+            orderValue: finalOrderValue,
+            itemCount: cleanOrderItems.length,
+            purpose: visit.purpose,
+            source: 'field',
+          });
+        }
         setConfirmedOrder({
           visitId: visit.id,
           dealerId: dealer.id,
@@ -7233,6 +7516,11 @@ export default function App() {
 
           <div className="flex items-center gap-2.5 shrink-0">
             <PWAInstallButton variant="header" />
+            <NotificationsBellButton
+              unreadCount={unreadNotificationsCount}
+              open={notificationsPanelOpen}
+              onClick={() => setNotificationsPanelOpen((prev) => !prev)}
+            />
             <div className="hidden sm:flex items-center gap-2 pl-2 border-l border-slate-200 text-xs text-slate-600">
               <span className="font-medium text-slate-900 max-w-[140px] truncate">
                 {profile.displayName}
@@ -8053,6 +8341,17 @@ export default function App() {
         order={confirmedOrder}
         todayIso={todayIso}
         onClose={() => setConfirmedOrder(null)}
+      />
+
+      <NotificationsPanel
+        open={notificationsPanelOpen}
+        notifications={notifications}
+        todayIso={todayIso}
+        onClose={() => setNotificationsPanelOpen(false)}
+        onSelectNotification={(item) => void handleSelectNotification(item)}
+        onMarkRead={(id) => void handleMarkNotificationRead(id)}
+        onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+        onDeleteNotification={(id) => void handleDeleteNotification(id)}
       />
 
       <SelfProfileModal

@@ -1015,6 +1015,147 @@
         "revision",
         "updatedAt"
       ]
+    },
+    "OrderNotification": {
+      "title": "OrderNotification",
+      "description": "Real-time notification delivered to supervisors, admins, and assigned subordinates whenever an order is booked.",
+      "type": "object",
+      "properties": {
+        "recipientUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target user UID receiving the notification, or 'admins' sentinel for admin-wide order-booked inbox."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["order_booked", "order_assigned"],
+          "description": "order_booked notifies supervisors/admins when an order is recorded; order_assigned notifies a subordinate when a manager books an order on their behalf."
+        },
+        "orderSource": {
+          "type": "string",
+          "enum": ["field", "telephonic", "completed"],
+          "description": "How the order was booked."
+        },
+        "visitId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "dealerCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "routeName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "orderDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "dispatchDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$"
+        },
+        "orderValue": {
+          "type": "number"
+        },
+        "itemCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "readAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "recipientUid",
+        "eventType",
+        "orderSource",
+        "visitId",
+        "dealerId",
+        "dealerName",
+        "dealerCode",
+        "routeName",
+        "orderDate",
+        "dispatchDate",
+        "orderValue",
+        "itemCount",
+        "ownerUid",
+        "ownerName",
+        "actorUid",
+        "actorName",
+        "title",
+        "message",
+        "read",
+        "readAtIso",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1065,6 +1206,10 @@
     "/adminAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AdminAuditLog" },
       "description": "Immutable append-only audit trail of all admin edits."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/OrderNotification" },
+      "description": "Real-time order-booked notifications for supervisors, admins, and assigned subordinates."
     }
   }
 }
